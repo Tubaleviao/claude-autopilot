@@ -14,7 +14,7 @@ Merging is the driver's job: a clean review ends CLEAN, the driver polls CI on t
 head commit (no model tokens) and merges, or sends the PR back to review with a
 Haiku summary of the failed CI logs.
 """
-import argparse, functools, itertools, hashlib, json, re, shutil, statistics, subprocess, time, urllib.error, urllib.request, uuid
+import argparse, functools, itertools, hashlib, json, os, re, shutil, statistics, subprocess, sys, time, urllib.error, urllib.request, uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -24,6 +24,14 @@ if not (AP / "config.json").exists():
     raise SystemExit("config.json missing: copy config.example.json to config.json and edit it")
 CFG = json.loads((AP / "config.json").read_text())
 PROJECTS_DIR = Path(CFG["projects_dir"]).expanduser()
+
+# Roadmap-step claims shared with every other Claude session on this machine (~/.claude/bin/claim.py).
+# Optional: without the module, autopilot runs as before (open PRs are its only in-flight signal).
+sys.path.insert(0, str(Path(CFG.get("claim_lib_dir", HOME / ".claude" / "bin")).expanduser()))
+try:
+    import claim as claims
+except ImportError:
+    claims = None
 
 
 def code_sig():
@@ -381,6 +389,31 @@ def in_flight_prs(proj):
     return [f"  - #{p['number']} {p['title']}" for p in open_prs(proj, include_parked=True)]
 
 
+def claim_owner(proj):
+    """Stable claim owner for this project's runs, so a resumed session keeps its claim."""
+    return f"autopilot:{proj}"
+
+
+def others_claims(proj):
+    """`  - Phase N (title) by ...` per live claim on proj held by a non-autopilot session."""
+    if not claims:
+        return []
+    return [f"  - {claims.describe(c)}" for c in claims.all_claims(proj) if c.get("owner") != claim_owner(proj)]
+
+
+def claim_precheck_step(proj, verdict):
+    """Claim the step the pre-check found (`PENDING: Phase 247: title`) before the run starts."""
+    if not claims:
+        return
+    title = verdict.split(":", 1)[1].strip() if ":" in verdict else ""
+    step = claims.step_from_title(title)
+    if not step:
+        return
+    ok, res = claims.take(proj, step, claim_owner(proj), title=title.title()[:120], by="autopilot",
+                          pr_check=False)
+    log(f"claim {proj} Phase {step}: {'taken' if ok else 'not taken: ' + str(res)}")
+
+
 def overrides(proj, slug, default, mode):
     """Prompt rules for projects that push to a fork and/or must not merge (config project_opts)."""
     rules, push = [], popt(proj, "push_remote")
@@ -406,6 +439,15 @@ def overrides(proj, slug, default, mode):
             rules.append(f"- These open PRs already implement roadmap steps and {why}: treat their steps "
                          "as done and pick the next pending step. Never open a second PR for the same "
                          "step.\n" + "\n".join(titles))
+        if claims:
+            held = others_claims(proj)
+            if held:
+                rules.append("- Other Claude sessions are working on these roadmap steps right now (claims): "
+                             "treat them as done and pick another step. Never start one.\n" + "\n".join(held))
+            rules.append(f"- Before starting a step, claim it: `~/.claude/bin/claim take {proj} <phase id> "
+                         "--title \"<step title>\" --by autopilot` (phase id like 247, A49, 11b; the driver may "
+                         "already hold it for you, which is fine). If it prints TAKEN, treat that step as done "
+                         "and pick the next one. Put `Phase <id>` in the PR title.")
     dep = popt(proj, "depends_on")
     if dep:
         dslug = repo_info(dep)[1]
@@ -537,10 +579,15 @@ def has_pending_step(proj):
     titles = in_flight_prs(proj)
     if titles:
         data += "\n\n--- OPEN PULL REQUESTS (their steps count as done) ---\n" + "\n".join(titles) + "\n"
+    held = others_claims(proj)
+    if held:
+        data += "\n\n--- STEPS CLAIMED BY OTHER SESSIONS (count as done) ---\n" + "\n".join(held) + "\n"
     ans = helper("precheck", (AP / "prompts/precheck.md").read_text(), data)
     last = [l for l in (ans or "").splitlines() if l.strip()]
     verdict = last[-1].strip().strip("*`").upper() if last else ""
     log(f"precheck {proj}: {verdict[:80] or 'no answer'}")
+    if verdict.startswith("PENDING"):
+        claim_precheck_step(proj, verdict)
     return not verdict.startswith("NONE")
 
 
@@ -854,7 +901,8 @@ def run_claude(proj, mode, minutes, extra, resume=None):
             r = subprocess.run(
                 ["claude", "-p", prompt, "--model", model, "--dangerously-skip-permissions",
                  "--output-format", "json", *sess],
-                cwd=wt, stdin=subprocess.DEVNULL, stdout=f, stderr=e, timeout=minutes * 60)
+                cwd=wt, stdin=subprocess.DEVNULL, stdout=f, stderr=e, timeout=minutes * 60,
+                env={**os.environ, "CLAIM_OWNER": claim_owner(proj)})
             rc = r.returncode
         except subprocess.TimeoutExpired:
             rc = "timeout"
@@ -1180,6 +1228,8 @@ def pick_and_run(minutes, args, u_before):
             log("nothing to do (all projects exhausted)")
             return False
         proj, mode, extra = work
+        if mode == "implement" and claims:  # fresh run: drop claims an abandoned earlier run left
+            claims.release_owner(claim_owner(proj))
         floor = CFG.get("min_step_minutes", 30)
         if mode in ("implement", "roadmap") and minutes < floor and not args.force:
             # A whole step does not fit: the run would declare INCOMPLETE without doing anything.
@@ -1203,6 +1253,11 @@ def pick_and_run(minutes, args, u_before):
     marker, reason, sid, meta = run_claude(proj, mode, minutes, extra, resume)
     _LAST_USAGE[0] = record_run(proj, mode, marker, reason, sid, meta, u_before)
     state = load_state()
+    if mode == "implement" and claims:
+        if reason:  # will resume: keep the step claimed until then
+            claims.extend_owner(claim_owner(proj), CFG.get("claim_resume_hours", 168))
+        else:  # PR open (it now marks the step in flight) or nothing to do: free the claim
+            claims.release_owner(claim_owner(proj))
 
     if reason:  # interrupted: keep session so the next run resumes it
         state.setdefault(proj, {})["pending"] = dict(

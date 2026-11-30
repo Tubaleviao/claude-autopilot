@@ -43,6 +43,7 @@ Rules:
 - **Trust**: only PRs by the `gh` user from same-repo branches (or the user's fork for `push_remote`) are reviewed/merged; roadmap mode reads only `@me` issues.
 - **Blocked**: a `BLOCKED` run parks the project until its roadmap file changes or `--unblock`.
 - **Streak**: after `streak_limit` (5) PRs in one project, it is skipped for new work until another project opens a PR.
+- **Step claims** (no duplicate work with manual sessions): every Claude session on the machine shares claims in `~/.claude/claims/` via `~/.claude/bin/claim` (enforced by a global hook). Steps claimed by other sessions count as done in the pre-check and the implement prompt. The driver claims the pre-check's step as `autopilot:<project>` before launching, keeps it while a run will resume (`claim_resume_hours`, 168) and releases it when the run ends. Without the claim module, this is skipped.
 - **Starved roadmaps**: a project with no pending step and no roadmap run for `starved_roadmap_days` (3) gets one ahead of others.
 - **Per-project options** (`project_opts`): `roadmap` path; `push_remote` (work from a fork, cross-repo PRs, no upstream issues); `merge: false` (stop at `READY`); `author_roadmap: false`; `depends_on` + `context` (this repo's work needs another project first: files `autopilot-dependency` issues there and waits on them).
 
