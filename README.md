@@ -21,6 +21,8 @@ Cron job that spends leftover Claude Code budget (5h window + weekly) on roadmap
 - **Telegram**: stuck/BLOCKED/self-review notify at once; routine events (PR opened/merged, resumes) are batched into one digest every `digest_minutes` (60; 0 = send each immediately).
 - **Starved roadmaps**: roadmap authoring normally runs only when no project has implement work. A project whose last precheck/run found no pending step (roadmap unchanged since) and that had no roadmap run for `starved_roadmap_days` (3) gets one ahead of the other projects' implement work.
 - **Streak rule**: if the last `streak_limit` (5) opened PRs were all in one project, that project is skipped for new work until another project has opened a PR (open PRs are still reviewed; falls back to it if nothing else has work). Open PRs across all projects are reviewed before new implement work.
+- **Open-PR limit**: `max_open_prs` (3) per project. At the limit nothing new starts, except the fix for a red default branch, and an interrupted implement run is put on hold (`held` in `state.json`, unfinished work committed on its local branch) until there is room. The driver enforces this between runs; within one run the prompt states how many PRs may still be opened. Parked PRs do not count.
+- **Order**: open PRs are reviewed oldest first; a PR stacked on another open PR waits for its base, then is moved to the default branch.
 
 ## Usage
     python3 autopilot.py --dry-run
@@ -51,6 +53,7 @@ A review run never waits for CI or merges. A clean review ends `CLEAN`; the driv
 - **green** → `gh pr merge --squash --delete-branch --match-head-commit <sha>` (a `merge: false` project is parked `READY` instead). No checks reported counts as green when the repo has no workflows, or after `ci_settle_minutes` (5) when none triggered; fork CI awaiting maintainer approval counts as green for `merge: false`.
 - **red only on jobs the default branch also fails** (latest completed push run per workflow) → the PR keeps waiting (one `WAITING` gate row, no review run). Once the default branch is green, it goes back to review with a note to merge the default branch in first.
 - **red** → the failed job logs (annotations + lines before the first `##[error]`) are condensed by Haiku and stored (`ci_context`); the PR goes back to review, whose prompt shows the summary under CI STATUS as a Medium+ finding.
+- **conflict with the default branch** → with `project_opts.<project>.auto_resolve` set, `conflicts.py` merges the default branch in (separate worktree `<project>-merge`), settles the roadmap's done line and priority table and the `generated` paths by rule, runs `commands`, and pushes; CI then judges the new head, with no review run (`CONFLICT_SETTLED`). Any other conflict goes back to review. The same step runs before each review.
 - **still pending after `ci_timeout_minutes` (30)** or **merge failed** (conflict) → back to review with that note.
 - **Default branch red for `main_red_fix_hours` (2)** (tracked as `main_red` in `state.json`) → the next implement prompt for that project says to fix it first in a PR titled `Fix <default> CI: ...`, with Haiku's summary of the failing jobs. This overrides `impl_exhausted` and the precheck, and stops once such a PR is open.
 - New commits on the PR drop the wait. A PR waiting on CI is not reviewed. Gate outcomes go to `runs.jsonl` as `mode: "gate"` rows (`MERGED`, `READY`, `CI_FAILED`, `CI_TIMEOUT`, `MERGE_FAILED`).
@@ -66,7 +69,7 @@ A review run never waits for CI or merges. A clean review ends `CLEAN`; the driv
 ## Telemetry + weekly self-review
 - `runs.jsonl`: one row per run (mode, model, duration vs budget, cost, turns, marker, interruption, usage before/after). `usage-log.jsonl`: one row per tick incl. the decision and its reason.
 - `python3 analyze.py [--days 7]` prints the summary (run efficiency, PR iterations per merge, window utilization/wasted headroom, week trajectory, skip reasons, learned k).
-- Every `selfreview_days` (7), once ≥ `selfreview_min_runs` runs exist, the next GO tick runs an Opus self-review (`prompts/selfreview.md`) before other work. Force: `python3 autopilot.py --force --mode selfreview`.
+- Once per weekly limit period (first GO tick after the weekly usage reset, i.e. Monday night; falls back to every `selfreview_days` if the reset time is unknown), once ≥ `selfreview_min_runs` runs exist, the next GO tick runs an Opus self-review (`prompts/selfreview.md`) before other work. Force: `python3 autopilot.py --force --mode selfreview`.
 - Guardrails (enforced by the driver after the run): it may change at most 3 whitelisted numeric config keys inside `BOUNDS` (see autopilot.py); edits to autopilot.py / analyze.py / prompts / any other config key are reverted. Prompt/code ideas go to `reports/<date>-selfreview.md` as proposals for you to approve. Backups: `reports/backup-*`.
 
 ## Pruning

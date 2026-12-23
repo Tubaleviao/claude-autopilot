@@ -18,6 +18,8 @@ import argparse, functools, itertools, hashlib, json, re, shutil, statistics, su
 from datetime import datetime, timezone
 from pathlib import Path
 
+import conflicts
+
 HOME = Path.home()
 AP = Path(__file__).resolve().parent
 if not (AP / "config.json").exists():
@@ -28,7 +30,7 @@ PROJECTS_DIR = Path(CFG["projects_dir"]).expanduser()
 
 def code_sig():
     """mtimes of the files loaded once at startup; prompts/ are re-read every run."""
-    return tuple((AP / f).stat().st_mtime for f in ("autopilot.py", "config.json"))
+    return tuple((AP / f).stat().st_mtime for f in ("autopilot.py", "conflicts.py", "config.json"))
 
 
 START_SIG = code_sig()
@@ -279,10 +281,11 @@ def remote_owner(proj, remote):
     return url.split("github.com")[-1].lstrip(":/").split("/")[0]
 
 
-def open_prs(proj, include_parked=False):
+def open_prs(proj, include_parked=False, include_ci_wait=False):
+    """Our open PRs, oldest first. Parked ones, and those waiting on CI, are hidden unless asked for."""
     _, slug, _ = repo_info(proj)
     out = sh(["gh", "pr", "list", "-R", slug, "--state", "open", "--limit", "50", "--json",
-              "number,title,headRefName,headRefOid,labels,isCrossRepository,headRepositoryOwner,author"])
+              "number,title,headRefName,headRefOid,baseRefName,labels,isCrossRepository,headRepositoryOwner,author"])
     # Only our own PRs: on a public repo anyone can open a fork PR from a branch named
     # autopilot/*, and review mode would merge it if it looks clean. A project with
     # push_remote works from our fork, so its PRs are cross-repo with us as head owner.
@@ -294,6 +297,7 @@ def open_prs(proj, include_parked=False):
            and (not fork or (p.get("headRepositoryOwner") or {}).get("login") == me)]
     if CFG["pr_scope"] == "autopilot":
         prs = [p for p in prs if p["headRefName"].startswith("autopilot/")]
+    prs.sort(key=lambda p: p["number"])
     if include_parked:
         return prs
     st = load_state().get(proj, {})
@@ -301,8 +305,14 @@ def open_prs(proj, include_parked=False):
     ci_wait = st.get("ci_wait", {})
     return [p for p in prs if "autopilot-stuck" not in [l["name"] for l in p["labels"]]
             and parked.get(str(p["number"])) != p["headRefOid"]
-            and (ci_wait.get(str(p["number"])) or {}).get("sha") != p["headRefOid"]
+            and (include_ci_wait or (ci_wait.get(str(p["number"])) or {}).get("sha") != p["headRefOid"])
             and not (waiting.get(str(p["number"])) == p["headRefOid"] and waits_on_dep(proj, p["number"]))]
+
+
+def pr_room(proj):
+    """How many more PRs may be opened before max_open_prs. Parked PRs do not count: they wait for a
+    human, and counting them would stop the project for good."""
+    return max(0, CFG.get("max_open_prs", 3) - len(open_prs(proj, include_ci_wait=True)))
 
 
 DEP_LABEL = "autopilot-dependency"
@@ -406,6 +416,7 @@ def overrides(proj, slug, default, mode):
             rules.append(f"- These open PRs already implement roadmap steps and {why}: treat their steps "
                          "as done and pick the next pending step. Never open a second PR for the same "
                          "step.\n" + "\n".join(titles))
+        rules.append(room_rule(proj))
     dep = popt(proj, "depends_on")
     if dep:
         dslug = repo_info(dep)[1]
@@ -542,6 +553,44 @@ def has_pending_step(proj):
     verdict = last[-1].strip().strip("*`").upper() if last else ""
     log(f"precheck {proj}: {verdict[:80] or 'no answer'}")
     return not verdict.startswith("NONE")
+
+
+def room_rule(proj):
+    room = pr_room(proj)
+    if not room:  # only main_fix_due() starts an implement run at the cap
+        return (f"- OPEN-PR LIMIT: {proj} is at its limit. The only PR you may open in this run is the one that "
+                "fixes the default branch's red CI. Start no roadmap step.")
+    return (f"- OPEN-PR LIMIT: open at most {room} new PR(s) in this run. After that start no further step, "
+            "even with budget left: finish with PR_OPENED. This limit wins over any instruction to keep going.")
+
+
+# ---------- merge conflicts ----------
+def auto_resolve(proj, num, branch, sha):
+    """Settle PR num's conflict with the default branch by rule (conflicts.py, no model run).
+
+    Returns (head sha, None) when there is nothing to do or it was settled and pushed (the sha is
+    then new), or (sha, reason) when a review run has to do it."""
+    opts = popt(proj, "auto_resolve")
+    if not opts or popt(proj, "push_remote"):
+        return sha, None
+    repo, _, default = repo_info(proj)
+    try:
+        if not conflicts.conflicts(repo, default, branch):
+            return sha, None
+        new = conflicts.resolve(repo, AP / "worktrees" / f"{proj}-merge", default, branch, sha,
+                                popt(proj, "roadmap", "ROADMAP.md"), opts)
+    except (conflicts.Refused, OSError, subprocess.SubprocessError) as e:
+        log(f"{proj} PR #{num}: conflict left to review: {e}")
+        return sha, str(e)[:500]
+    log(f"{proj} PR #{num}: conflict settled {sha[:8]} -> {new[:8]}")
+    gate_row(proj, str(num), "CONFLICT_SETTLED")
+    return new, None
+
+
+def conflict_text(default, why):
+    return (f"The branch conflicts with {default} and the driver could not settle it by rule ({why}). First merge "
+            f"origin/{default} into the branch, resolve, regenerate generated files instead of merging them by "
+            f"hand, run the tests, push, and finish FIXED.")
 
 
 # ---------- CI gate (driver-side merge) ----------
@@ -686,6 +735,40 @@ def gate_row(proj, num, marker, note=""):
                                 cost=0, turns=0)) + "\n")
 
 
+def stacked_on(pr, prs):
+    """The open PR that `pr` is based on, or None."""
+    return next((q for q in prs if q["headRefName"] == pr["baseRefName"]), None)
+
+
+def retarget(proj, pr):
+    """Point a PR whose base PR was merged at the default branch. False when the base was not merged."""
+    _, slug, default = repo_info(proj)
+    n = sh(["gh", "pr", "list", "-R", slug, "--state", "merged", "--head", pr["baseRefName"],
+            "--json", "number", "--jq", "length"], check=False)
+    if n in ("", "0"):
+        return False
+    r = subprocess.run(["gh", "pr", "edit", str(pr["number"]), "-R", slug, "--base", default],
+                       capture_output=True, text=True)
+    log(f"{proj} PR #{pr['number']}: retarget to {default} {'ok' if not r.returncode else r.stderr.strip()[:200]}")
+    return r.returncode == 0
+
+
+def merge_pr(proj, key, sha, prs):
+    """Squash-merge and delete the branch. PRs stacked on it are moved to the default branch before
+    the delete, so that GitHub does not close them with it. Returns an error text or None."""
+    _, slug, _ = repo_info(proj)
+    pr = next((p for p in prs if str(p["number"]) == key), None)
+    children = [p for p in prs if pr and p["baseRefName"] == pr["headRefName"]]
+    r = subprocess.run(["gh", "pr", "merge", key, "-R", slug, "--squash",
+                        *([] if children else ["--delete-branch"]), "--match-head-commit", sha],
+                       cwd=PROJECTS_DIR, capture_output=True, text=True)
+    if r.returncode:
+        return (r.stderr or r.stdout).strip()[:500] or "gh pr merge failed"
+    if children and all([retarget(proj, c) for c in children]):
+        sh(["gh", "api", "-X", "DELETE", f"repos/{slug}/git/refs/heads/{pr['headRefName']}"], check=False)
+    return None
+
+
 def process_ci_waits(projects):
     """Merge PRs whose clean review is now green on CI; send red/stuck ones back to review."""
     state = load_state()
@@ -694,10 +777,27 @@ def process_ci_waits(projects):
         st = state.setdefault(proj, {})
         changed |= track_main_ci(st, proj)
         main_bad = set((st.get("main_red") or {}).get("names", []))
-        for key, w in list(st.get("ci_wait", {}).items()):
+        prs = open_prs(proj, include_parked=True) if st.get("ci_wait") else []
+        for key, w in sorted(st.get("ci_wait", {}).items(), key=lambda kw: int(kw[0])):
             res, failed = ci_status(proj, key, w["sha"], w["since"])
             _, slug, default = repo_info(proj)
             ctx = None
+            pr = next((p for p in prs if str(p["number"]) == key), None)
+            if res in ("pass", "pending") and pr and popt(proj, "merge", True):
+                if pr["baseRefName"] != default and (stacked_on(pr, prs) or not retarget(proj, pr)):
+                    continue  # merging now would land it in its base's branch: wait for the base PR
+                new, why = auto_resolve(proj, key, pr["headRefName"], w["sha"])
+                if new != w["sha"]:  # same reviewed change on a newer base: CI judges it again, no review run
+                    st["ci_wait"][key] = dict(sha=new, since=time.time())
+                    save_state(state)
+                    continue
+                if why:
+                    gate_row(proj, key, "MERGE_FAILED", why)
+                    notify(f"{proj} PR #{key}: conflict needs a review run")
+                    st["ci_wait"].pop(key)
+                    st.setdefault("ci_context", {})[key] = dict(sha=w["sha"], text=conflict_text(default, why))
+                    save_state(state)
+                    continue
             if res == "fail" and {c["name"] for c in failed} <= main_bad:
                 # main fails the same jobs: a review run would only fix main's breakage inside this PR.
                 # Keep waiting; once main is green the PR goes back to review to merge it in.
@@ -732,15 +832,12 @@ def process_ci_waits(projects):
                 gate_row(proj, key, "READY")
                 notify(f"{proj} PR #{key} ready for upstream review (not merged)")
             else:
-                r = subprocess.run(["gh", "pr", "merge", key, "-R", slug, "--squash", "--delete-branch",
-                                    "--match-head-commit", w["sha"]],
-                                   cwd=PROJECTS_DIR, capture_output=True, text=True)
-                if r.returncode == 0:
+                err = merge_pr(proj, key, w["sha"], prs)
+                if err is None:
                     st.get("prs", {}).pop(key, None)
                     gate_row(proj, key, "MERGED")
                     notify(f"{proj} PR #{key} merged")
                 else:
-                    err = (r.stderr or r.stdout).strip()[:500]
                     ctx = (f"CI is green, but the driver's `gh pr merge --squash` failed: {err}\n"
                            f"Usually a conflict with {default}: merge origin/{default} into the branch, resolve, "
                            f"run the tests, push, and finish FIXED.")
@@ -823,6 +920,8 @@ def run_claude(proj, mode, minutes, extra, resume=None):
         sid = resume["session_id"]
         prompt = RESUME_PROMPT.format(reason=resume["reason"], minutes=int(minutes), deadline=deadline,
                                       markers=RESUME_MARKERS[mode])
+        if mode == "implement":
+            prompt += "\n" + room_rule(proj)
         sess = ["--resume", sid]
     else:
         sid = str(uuid.uuid4())
@@ -901,9 +1000,19 @@ def record_run(proj, mode, marker, reason, sid, meta, u_before):
 
 
 # ---------- weekly self-review ----------
-def selfreview_due(state):
+def selfreview_due(state, u=None):
+    """Once per weekly limit period: due on the first GO tick after the weekly reset
+    (seven_day resets_at - 7d). Falls back to every selfreview_days when the reset is unknown."""
     last = state.get(SELF, {}).get("last_selfreview", 0)
-    if time.time() - last < CFG["selfreview_days"] * 86400:
+    ra7 = (u or {}).get("ra7")
+    try:
+        week_start = datetime.fromisoformat(ra7).timestamp() - 7 * 86400
+    except (TypeError, ValueError):
+        week_start = None
+    if week_start is not None:
+        if last >= week_start:
+            return False
+    elif time.time() - last < CFG["selfreview_days"] * 86400:
         return False
     if not RUNS_F.exists():
         return False
@@ -1041,6 +1150,46 @@ def mark_exhausted(state, proj, kind, default, forever=False):
     save_state(state)
 
 
+def checkpoint(wt, sid):
+    """Commit a held session's unfinished work locally (review runs reset the worktree); return its branch."""
+    branch = sh(["git", "branch", "--show-current"], wt)
+    if sh(["git", "status", "--porcelain"], wt):
+        if not branch.startswith("autopilot/"):
+            branch = f"autopilot/held-{sid[:8]}"
+            sh(["git", "checkout", "-q", "-b", branch], wt)
+        sh(["git", "add", "-A"], wt)
+        sh(["git", "commit", "-q", "--no-verify", "-m", "wip: checkpoint of a held autopilot run"], wt)
+    return branch
+
+
+def hold_or_release(state, projects):
+    """An interrupted implement session waits while its project is at max_open_prs, so the open PRs
+    are reviewed first; it is resumed once there is room again."""
+    for proj in projects:
+        st = state.get(proj, {})
+        p, held = st.get("pending"), st.get("held")
+        if p and p["mode"] == "implement" and not held and not pr_room(proj):
+            wt = AP / "worktrees" / proj
+            try:
+                p["branch"] = checkpoint(wt, p["session_id"]) if wt.exists() else ""
+            except RuntimeError as e:
+                log(f"{proj}: cannot checkpoint the pending run, resuming it instead: {e}")
+                continue
+            st["held"] = dict(st.pop("pending"), held_at=time.time())
+            save_state(state)
+            log(f"{proj}: open-PR limit reached; pending implement run held")
+        elif held and not p and pr_room(proj):
+            held = st.pop("held")
+            held["ts"] += time.time() - held.pop("held_at")  # time on hold is not staleness
+            branch = held.pop("branch", "")
+            if branch:
+                held["reason"] += f"; put on hold, unfinished work is committed on local branch {branch}"
+                sh(["git", "checkout", "-q", branch], AP / "worktrees" / proj, check=False)
+            st["pending"] = held
+            save_state(state)
+            log(f"{proj}: room for new PRs; held implement run released")
+
+
 def find_pending(state, projects):
     """First interrupted session still worth resuming (priority order)."""
     for proj in [*projects, SELF]:
@@ -1093,6 +1242,8 @@ def _choose_work(state, args, projects, review_projects):
             work = _review_work(state, args, proj)
             if work:
                 return work
+    if not args.force:  # at the open-PR limit nothing new starts, except the fix for a red default branch
+        projects = [p for p in projects if pr_room(p) or main_fix_due(state, p)]
     if not args.mode:  # pass A1: a starved project gets roadmap authoring ahead of others' implement work
         for proj in projects:
             if starved_for_roadmap(state, args, proj):
@@ -1139,7 +1290,10 @@ def _review_work(state, args, proj):
     prs = open_prs(proj)
     if not prs:
         return None
-    p = prs[0]
+    everything = open_prs(proj, include_parked=True)
+    p = next((q for q in prs if not stacked_on(q, everything)), None)  # oldest first, a base before its stack
+    if not p:
+        return None
     ps = state.setdefault(proj, {}).setdefault("prs", {})
     open_nums = {str(x["number"]) for x in prs}
     for k in [k for k in ps if k not in open_nums]:  # stale counters of PRs no longer open
@@ -1151,7 +1305,16 @@ def _review_work(state, args, proj):
         save_state(state)
         notify(f"{proj} PR #{p['number']} stuck after {it-1} review iterations", urgent=True)
         return None
-    return proj, "review", dict(pr=p["number"], branch=p["headRefName"], sha=p["headRefOid"], iteration=it,
+    sha, why = auto_resolve(proj, p["number"], p["headRefName"], p["headRefOid"])
+    if why:
+        ctxs = state[proj].setdefault("ci_context", {})
+        old = ctxs.get(str(p["number"])) or {}
+        text = conflict_text(repo_info(proj)[2], why)
+        if old.get("sha") == sha and text not in old["text"]:
+            text += "\n" + old["text"]
+        ctxs[str(p["number"])] = dict(sha=sha, text=text)
+        save_state(state)
+    return proj, "review", dict(pr=p["number"], branch=p["headRefName"], sha=sha, iteration=it,
                                 max_iter=CFG["max_review_iterations"])
 
 
@@ -1162,6 +1325,8 @@ def pick_and_run(minutes, args, u_before):
     """Run one unit of work. Return True if a run finished normally."""
     state = load_state()
     projects = [args.project] if args.project else CFG["projects"]
+    if not args.force:
+        hold_or_release(state, projects)
     pend = find_pending(state, projects)
     resume = None
     if pend:
@@ -1172,7 +1337,7 @@ def pick_and_run(minutes, args, u_before):
             # A short resume answers INCOMPLETE within seconds and burns max_resumes: wait for a real budget.
             log(f"only {minutes:.0f}m budget (< min_step_minutes {floor}); resume of {proj}/{mode} waits")
             return False
-    elif args.mode == "selfreview" or (not args.mode and selfreview_due(state)):
+    elif args.mode == "selfreview" or (not args.mode and selfreview_due(state, u_before)):
         proj, mode, extra = SELF, "selfreview", prepare_selfreview()
     else:
         work = choose_work(state, args)

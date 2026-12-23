@@ -1,0 +1,216 @@
+"""python3 -m unittest test_autopilot   (no network, no model runs)"""
+import subprocess, tempfile, time, types, unittest
+from pathlib import Path
+from unittest import mock
+
+import autopilot as ap
+import conflicts
+
+
+def road(done, rows, body="spec\n"):
+    table = "".join(f"| {i} | {n} | t{n} |\n" for i, n in enumerate(rows, 1))
+    return f"# R\n\nPhases {', '.join(done)} are done (x).\n\n| P | Phase | T |\n|---|---|---|\n{table}\n{body}"
+
+
+class Roadmap(unittest.TestCase):
+    base = road(["1", "2"], ["3", "4", "5", "6"])
+
+    def test_both_sides_finish_a_phase(self):
+        out = conflicts.merge_roadmap(self.base, road(["1", "2", "4"], ["3", "5", "6"]),
+                                      road(["1", "2", "3"], ["4", "5", "6"]))
+        self.assertEqual(out, road(["1", "2", "3", "4"], ["5", "6"]))
+
+    def test_other_edits_survive(self):
+        out = conflicts.merge_roadmap(self.base, road(["1", "2", "4"], ["3", "5", "6"], "spec\n\nDone 4\n"),
+                                      road(["1", "2", "3"], ["4", "5", "6"]))
+        self.assertIn("Done 4", out)
+
+    def test_refusals(self):
+        main = road(["1", "2", "3"], ["4", "5", "6"], "theirs\n")
+        for branch in (road(["1", "2"], ["3", "4", "5", "6", "7"]),          # adds a row
+                       road(["1", "2"], ["4", "3", "5", "6"]),               # reorders
+                       road(["1", "2", "4"], ["3", "5", "6"], "mine\n"),     # conflicts elsewhere
+                       "no index\n"):
+            with self.assertRaises(conflicts.Refused):
+                conflicts.merge_roadmap(self.base, branch, main)
+
+
+class Resolve(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.t = Path(td.name)
+        self.repo = self.t / "repo"
+        self.g("init", "-q", "--bare", "-b", "main", str(self.t / "o.git"), cwd=self.t)
+        self.g("clone", "-q", str(self.t / "o.git"), str(self.repo), cwd=self.t)
+        for k, v in (("user.email", "t@example.com"), ("user.name", "t")):
+            self.g("config", k, v)
+        self.g("checkout", "-q", "-b", "main")
+        self.commit("main", {"R.md": road(["1"], ["2", "3", "4"]), "gen": "0\n", "code": "0\n"})
+
+    def g(self, *a, cwd=None):
+        return subprocess.run(["git", *a], cwd=cwd or self.repo, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, branch, files):
+        for f, t in files.items():
+            (self.repo / f).write_text(t)
+        self.g("add", "-A")
+        self.g("commit", "-q", "-m", "c")
+        self.g("push", "-q", "origin", branch)
+        return self.g("rev-parse", "HEAD")
+
+    def fork(self, branch_files, main_files):
+        self.g("checkout", "-q", "-b", "pr")
+        sha = self.commit("pr", branch_files)
+        self.g("checkout", "-q", "main")
+        self.commit("main", main_files)
+        return sha
+
+    def go(self, sha):
+        return conflicts.resolve(self.repo, self.t / "wt", "main", "pr", sha, "R.md",
+                                 {"generated": ["gen"], "commands": [["sh", "-c", "echo regenerated > gen"]]})
+
+    def test_settles_and_pushes(self):
+        sha = self.fork({"R.md": road(["1", "3"], ["2", "4"]), "gen": "pr\n"},
+                        {"R.md": road(["1", "2"], ["3", "4"]), "gen": "main\n"})
+        self.assertTrue(conflicts.conflicts(self.repo, "main", "pr"))
+        new = self.go(sha)
+        self.assertEqual(self.g("ls-remote", "origin", "refs/heads/pr").split()[0], new)
+        self.assertEqual(self.g("show", f"{new}:R.md") + "\n", road(["1", "2", "3"], ["4"]))
+        self.assertEqual(self.g("show", f"{new}:gen"), "regenerated")
+        self.assertFalse(conflicts.conflicts(self.repo, "main", "pr"))
+
+    def test_code_conflict_refused_and_not_pushed(self):
+        sha = self.fork({"code": "pr\n"}, {"code": "main\n"})
+        for _ in range(2):  # the refused merge must not break the next attempt
+            with self.assertRaisesRegex(conflicts.Refused, "conflicts in code"):
+                self.go(sha)
+        self.assertEqual(self.g("ls-remote", "origin", "refs/heads/pr").split()[0], sha)
+
+    def test_moved_head_refused(self):
+        self.fork({"gen": "pr\n"}, {"gen": "main\n"})
+        with self.assertRaisesRegex(conflicts.Refused, "moved"):
+            self.go(self.g("rev-parse", "origin/main"))
+
+
+def pr(n, base="main", **k):
+    return dict(number=n, title=f"p{n}", headRefName=f"autopilot/b{n}", headRefOid=f"s{n}", baseRefName=base,
+                labels=[], isCrossRepository=False, headRepositoryOwner={"login": "me"}, author={"login": "me"}, **k)
+
+
+class Driver(unittest.TestCase):
+    """GitHub, state.json and the model are faked; the driver's decisions are real."""
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.state, self.prs, self.merged = {"p": {}}, [], []
+        import copy, json
+        fakes = dict(AP=Path(td.name), RUNS_F=Path(td.name) / "runs", STATE_F=Path(td.name) / "state.json",
+                     CFG=dict(projects=["p"], pr_scope="autopilot", max_open_prs=3, max_review_iterations=8,
+                              resume_max_hours=48, max_resumes=4, project_opts={}),
+                     repo_info=lambda p: (Path(td.name), "o/p", "main"), gh_login=lambda: "me",
+                     sh=self.sh, notify=lambda *a, **k: None, log=lambda *a: None, main_ci=lambda p: [],
+                     exhausted=lambda *a: False)
+        for k, v in fakes.items():
+            m = mock.patch.object(ap, k, v)
+            m.start()
+            self.addCleanup(m.stop)
+        ap.save_state(self.state)
+        self.args = types.SimpleNamespace(project=None, mode=None, force=False)
+
+    def sh(self, cmd, cwd=None, check=True):
+        if cmd[:3] == ["gh", "pr", "list"] and "open" in cmd:
+            import json
+            return json.dumps(list(reversed(self.prs)))  # gh lists newest first
+        return ""
+
+    def choose(self):
+        return ap._choose_work(self.state, self.args, ["p"], ["p"])
+
+    def save(self, **st):
+        self.state["p"].update(st)
+        ap.save_state(self.state)
+
+    def test_oldest_first(self):
+        self.prs = [pr(1), pr(2), pr(3)]
+        self.assertEqual(self.choose()[2]["pr"], 1)
+
+    def test_base_before_its_stack(self):
+        self.prs = [pr(1, base="autopilot/b2"), pr(2)]
+        self.assertEqual(self.choose()[2]["pr"], 2)
+
+    def waiting(self, *nums):
+        self.save(ci_wait={str(n): dict(sha=f"s{n}", since=time.time()) for n in nums})
+
+    def test_cap_stops_new_work(self):
+        self.prs = [pr(1), pr(2), pr(3)]
+        self.waiting(1, 2, 3)
+        self.assertIsNone(self.choose())
+        self.prs.pop()
+        self.assertEqual(self.choose()[1], "implement")
+
+    def test_cap_lets_the_main_fix_through(self):
+        self.prs = [pr(1), pr(2), pr(3)]
+        self.waiting(1, 2, 3)
+        self.save(main_red=dict(since=0, names=["x"]))
+        self.assertEqual(self.choose()[1], "implement")
+        self.assertIn("red CI", ap.room_rule("p"))
+
+    def test_parked_prs_do_not_count(self):
+        self.prs = [pr(1), pr(2), pr(3)]
+        self.save(parked_prs={"1": "s1"})
+        self.assertEqual(ap.pr_room("p"), 1)
+
+    def test_pending_run_is_held_and_released(self):
+        self.prs = [pr(1), pr(2), pr(3)]
+        self.save(pending=dict(mode="implement", session_id="abc", extra={}, reason="r", ts=100.0, resumes=1))
+        ap.hold_or_release(self.state, ["p"])
+        self.assertNotIn("pending", self.state["p"])
+        self.assertIsNone(ap.find_pending(self.state, ["p"]))
+        self.prs.pop()
+        ap.hold_or_release(self.state, ["p"])
+        self.assertEqual(self.state["p"]["pending"]["session_id"], "abc")
+        self.assertNotIn("held", self.state["p"])
+
+    def gate(self, resolve=lambda p, n, b, s: (s, None)):
+        with mock.patch.object(ap, "ci_status", lambda *a: ("pass", [])), \
+             mock.patch.object(ap, "auto_resolve", resolve), \
+             mock.patch.object(ap, "merge_pr", lambda p, k, s, prs: self.merged.append((k, s))):
+            ap.process_ci_waits(["p"])
+        return ap.load_state()["p"]
+
+    def test_gate_merges_green_but_not_stacked(self):
+        self.prs = [pr(1), pr(2, base="autopilot/b1")]
+        self.waiting(1, 2)
+        st = self.gate()
+        self.assertEqual(self.merged, [("1", "s1")])
+        self.assertIn("2", st["ci_wait"])
+
+    def test_gate_waits_for_ci_after_settling(self):
+        self.prs = [pr(1)]
+        self.waiting(1)
+        st = self.gate(lambda p, n, b, s: ("new", None))
+        self.assertEqual((self.merged, st["ci_wait"]["1"]["sha"]), ([], "new"))
+
+    def test_gate_sends_code_conflict_to_review(self):
+        self.prs = [pr(1)]
+        self.waiting(1)
+        st = self.gate(lambda p, n, b, s: (s, "conflicts in a.gd"))
+        self.assertEqual((self.merged, st["ci_wait"]), ([], {}))
+        self.assertIn("a.gd", st["ci_context"]["1"]["text"])
+
+
+class Checkpoint(unittest.TestCase):
+    def test_unfinished_work_is_committed(self):
+        with tempfile.TemporaryDirectory() as td:
+            g = lambda *a: subprocess.run(["git", *a], cwd=td, check=True, capture_output=True, text=True).stdout.strip()
+            g("init", "-q", "-b", "main"); g("config", "user.email", "t@example.com"); g("config", "user.name", "t")
+            g("commit", "-q", "--allow-empty", "-m", "c"); g("checkout", "-q", "--detach")
+            (Path(td) / "f").write_text("x")
+            self.assertEqual(ap.checkpoint(td, "0123456789"), "autopilot/held-01234567")
+            self.assertEqual((g("status", "--porcelain"), g("show", "HEAD:f")), ("", "x"))
+
+
+if __name__ == "__main__":
+    unittest.main()
