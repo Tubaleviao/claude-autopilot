@@ -98,7 +98,7 @@ def pr(n, base="main", **k):
                 labels=[], isCrossRepository=False, headRepositoryOwner={"login": "me"}, author={"login": "me"}, **k)
 
 
-class Driver(unittest.TestCase):
+class DriverBase(unittest.TestCase):
     """GitHub, state.json and the model are faked; the driver's decisions are real."""
 
     def setUp(self):
@@ -132,6 +132,8 @@ class Driver(unittest.TestCase):
         self.state["p"].update(st)
         ap.save_state(self.state)
 
+
+class Driver(DriverBase):
     def test_oldest_first(self):
         self.prs = [pr(1), pr(2), pr(3)]
         self.assertEqual(self.choose()[2]["pr"], 1)
@@ -199,6 +201,51 @@ class Driver(unittest.TestCase):
         st = self.gate(lambda p, n, b, s: (s, "conflicts in a.gd"))
         self.assertEqual((self.merged, st["ci_wait"]), ([], {}))
         self.assertIn("a.gd", st["ci_context"]["1"]["text"])
+
+
+class Turns(DriverBase):
+    """Two projects: p has a review queue, q has none."""
+
+    def setUp(self):
+        super().setUp()
+        ap.CFG["projects"] = ["p", "q"]
+        m = mock.patch.object(ap, "open_prs", lambda proj, **k: list(self.prs) if proj == "p" else [])
+        m.start()
+        self.addCleanup(m.stop)
+        self.prs = [pr(1), pr(2), pr(3), pr(4)]
+
+    def ran(self, *rows):
+        import json
+        ap.RUNS_F.write_text("".join(json.dumps(dict(project=p, mode=m, ts=i, marker="FIXED")) + "\n"
+                                     for i, (p, m) in enumerate(rows, 1)))
+
+    def next(self, **k):
+        work = ap.choose_work(self.state, self.args, **k)
+        return work and work[:2]
+
+    def test_turns_alternate(self):
+        self.ran(("q", "implement"), ("p", "review"))
+        self.assertEqual(self.next(), ("q", "implement"))
+        self.ran(("p", "review"), ("q", "implement"))
+        self.assertEqual(self.next(), ("p", "review"))
+
+    def test_config_order_without_history(self):
+        self.assertEqual(self.next(), ("p", "review"))
+
+    def test_gate_rows_are_not_turns(self):
+        self.ran(("q", "implement"), ("p", "review"), ("q", "gate"))
+        self.assertEqual(self.next(), ("q", "implement"))
+
+    def test_idle_project_passes_its_turn(self):
+        self.ran(("q", "implement"), ("p", "review"))
+        with mock.patch.object(ap, "exhausted", lambda s, proj, *a: proj == "q"):
+            self.assertEqual(self.next(), ("p", "review"))
+
+    def test_short_budget_reviews_only(self):
+        self.ran(("q", "implement"), ("p", "review"))
+        self.assertEqual(self.next(reviews_only=True), ("p", "review"))
+        self.prs = []
+        self.assertIsNone(self.next(reviews_only=True))
 
 
 class Checkpoint(unittest.TestCase):

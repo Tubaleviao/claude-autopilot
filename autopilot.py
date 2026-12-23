@@ -1273,8 +1273,25 @@ def streak_project():
     return last[0] if len(last) == n and len(set(last)) == 1 else None
 
 
-def choose_work(state, args):
-    projects = [args.project] if args.project else CFG["projects"]
+def by_turn(projects):
+    """Projects by when they last had a model run, longest ago first (ties: config order), so one
+    project's PR queue cannot keep the others waiting. Gate rows are the driver's, not a turn."""
+    last = {}
+    if RUNS_F.exists():
+        for l in RUNS_F.read_text().splitlines():
+            if l.strip():
+                r = json.loads(l)
+                if r.get("mode") != "gate":
+                    last[r.get("project")] = r.get("ts", 0)
+    return sorted(projects, key=lambda p: last.get(p, 0))
+
+
+def choose_work(state, args, reviews_only=False):
+    """(project, mode, extra) for the next run, or None. reviews_only: the budget left is too short
+    for a new step, so projects without a PR to review pass their turn."""
+    projects = [args.project] if args.project else by_turn(CFG["projects"])
+    if reviews_only:
+        return _choose_work(state, args, [], projects)
     hot = None if args.project else streak_project()
     if hot and hot in projects:  # same project opened the last N PRs: move on to the next one
         log(f"streak: last {CFG.get('streak_limit', 5)} PRs all in {hot}; deprioritized for new work")
@@ -1285,20 +1302,21 @@ def choose_work(state, args):
 
 
 def _choose_work(state, args, projects, review_projects):
-    for proj in review_projects:  # pass A0: open PRs are always finished first
+    """Go through review_projects in order; each offers its open PR, else (if in projects) new work."""
+    # at the open-PR limit nothing new starts, except the fix for a red default branch
+    room = functools.cache(lambda p: args.force or pr_room(p) or main_fix_due(state, p))
+    for proj in review_projects:
+        # a project's open PRs are finished before it starts anything new
         if args.mode == "review" or (not args.mode and open_prs(proj)):
             work = _review_work(state, args, proj)
             if work:
                 return work
-    if not args.force:  # at the open-PR limit nothing new starts, except the fix for a red default branch
-        projects = [p for p in projects if pr_room(p) or main_fix_due(state, p)]
-    if not args.mode:  # pass A1: a starved project gets roadmap authoring ahead of others' implement work
-        for proj in projects:
-            if starved_for_roadmap(state, args, proj):
-                log(f"{proj}: no pending steps and no roadmap run in {CFG.get('starved_roadmap_days', 3)}d; "
-                    f"authoring roadmap ahead of other projects")
-                return proj, "roadmap", {}
-    for proj in projects:  # pass A: review open PR, else implement next step
+        if proj not in projects or not room(proj):
+            continue
+        if not args.mode and starved_for_roadmap(state, args, proj):
+            log(f"{proj}: no pending steps and no roadmap run in {CFG.get('starved_roadmap_days', 3)}d; "
+                f"authoring roadmap ahead of other projects")
+            return proj, "roadmap", {}
         _, slug, default = repo_info(proj)
         # open dependency issues from a dependent repo, or a long-red default branch, override
         # impl_exhausted: PRs wait on them
@@ -1307,10 +1325,10 @@ def _choose_work(state, args, projects, review_projects):
                      or (dependents(proj) and dep_issues(slug)) or main_fix_due(state, proj)) \
                 and (args.force or not exhausted(state, proj, "human_blocked", default)):
             return proj, "implement", {}
-    if args.mode in (None, "roadmap"):  # pass B: author new roadmap items (Opus, see model_by_mode)
+    if args.mode in (None, "roadmap"):  # nothing else anywhere: author new roadmap items (Opus, see model_by_mode)
         for proj in projects:
             _, _, default = repo_info(proj)
-            if popt(proj, "author_roadmap", True) \
+            if room(proj) and popt(proj, "author_roadmap", True) \
                     and not exhausted(state, proj, "roadmap_exhausted", default) \
                     and (args.force or not exhausted(state, proj, "human_blocked", default)):
                 return proj, "roadmap", {}
@@ -1318,10 +1336,10 @@ def _choose_work(state, args, projects, review_projects):
 
 
 def starved_for_roadmap(state, args, proj):
-    """Pass B only runs when no project has implement work, so a project out of steps never gets new
-    ones while another always has some. True when its last precheck/run found no pending step and
+    """Roadmap authoring otherwise runs only when no project has a PR to review or a step to implement,
+    so a project out of steps would never get new ones while another always has some. True when its last precheck/run found no pending step and
     the roadmap is unchanged since (the impl_exhausted record may have expired: nothing re-checks
-    it while other projects win pass A), and it had no roadmap run for starved_roadmap_days."""
+    it while other projects are served), and it had no roadmap run for starved_roadmap_days."""
     _, _, default = repo_info(proj)
     e = state.get(proj, {}).get("impl_exhausted")
     if not e or e.get("hash") != roadmap_hash(proj, default) or not popt(proj, "author_roadmap", True) \
@@ -1388,18 +1406,17 @@ def pick_and_run(minutes, args, u_before):
     elif args.mode == "selfreview" or (not args.mode and selfreview_due(state, u_before)):
         proj, mode, extra = SELF, "selfreview", prepare_selfreview()
     else:
-        work = choose_work(state, args)
+        floor = CFG.get("min_step_minutes", 30)
+        # A whole step would not fit: the run would declare INCOMPLETE without doing anything.
+        short = minutes < floor and not args.force
+        work = choose_work(state, args, reviews_only=short)
         if not work:
-            log("nothing to do (all projects exhausted)")
+            log(f"only {minutes:.0f}m budget (< min_step_minutes {floor}) and no PR to review; no new work this window"
+                if short else "nothing to do (all projects exhausted)")
             return False
         proj, mode, extra = work
         if mode == "implement" and claims and not state.get(proj, {}).get("held"):  # fresh run: drop claims an abandoned earlier run left
             claims.release_owner(claim_owner(proj))
-        floor = CFG.get("min_step_minutes", 30)
-        if mode in ("implement", "roadmap") and minutes < floor and not args.force:
-            # A whole step does not fit: the run would declare INCOMPLETE without doing anything.
-            log(f"only {minutes:.0f}m budget (< min_step_minutes {floor}); no new {mode} this window")
-            return False
         if mode == "implement" and CFG.get("precheck", True) and not args.force \
                 and popt(proj, "merge", True) and not (dependents(proj) and dep_issues(repo_info(proj)[1])) \
                 and not main_fix_due(state, proj) and not has_pending_step(proj):
