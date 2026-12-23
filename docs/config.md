@@ -5,7 +5,7 @@ Copy `config.example.json` to `config.json` and edit. `u5` = % of the current 5h
 ## Projects
 | Key | Default | Meaning |
 |---|---|---|
-| `projects` | – | Projects to work on, highest priority first. Each name is the folder name under `projects_dir`. |
+| `projects` | – | Projects to work on. They take turns, least recently run first; the order here only breaks ties. Each name is the folder name under `projects_dir`. |
 | `projects_dir` | `~/projects` | Folder holding the project clones. |
 | `project_opts` | `{}` | Per-project options, keyed by project name (see below). |
 | `pr_scope` | `autopilot` | `autopilot`: only review your PRs on `autopilot/*` branches. Any other value: all your open PRs. |

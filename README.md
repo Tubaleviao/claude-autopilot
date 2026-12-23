@@ -8,7 +8,7 @@ Cron job that spends leftover Claude Code budget on roadmap work: each tick read
 ## Setup
 Needs Python 3.9+, `gh` logged in, and Claude Code logged in with a Pro/Max subscription.
 
-1. `cp config.example.json config.json`, then set `projects` to your project **folder names** under `projects_dir` (highest priority first) and fix or delete the `project_opts` example. Every key is explained in [docs/config.md](docs/config.md). Each project needs a GitHub `origin` and a `ROADMAP.md`.
+1. `cp config.example.json config.json`, then set `projects` to your project **folder names** under `projects_dir` and fix or delete the `project_opts` example. Every key is explained in [docs/config.md](docs/config.md). Each project needs a GitHub `origin` and a `ROADMAP.md`.
 2. `mkdir -p logs && python3 autopilot.py --dry-run` should print a decision.
 3. Add to `crontab -e` (PATH must reach `claude` and `gh`):
 
@@ -34,7 +34,7 @@ Simulated week with no manual usage (one setup, k = 0.10, work always available;
 - Runs go back-to-back within a tick (`max_runs_per_tick`), re-reading usage after each. No new step starts with less than `min_step_minutes` (30) left.
 
 ## What it works on
-Per project, in config priority order:
+Projects take turns: the one whose last run is oldest goes first, and one with nothing to do passes. On its turn a project gets one run:
 1. Open `autopilot/*` PR → review + fix until clean (`CLEAN`), then the driver merges it (CI gate).
 2. Else implement the next roadmap step **in full** (a whole section/phase, never a partial PR), one branch + PR per step (`autopilot/<MMDD>-<session6>-<slug>`). Unfinished → `INCOMPLETE`, resumed next run.
 3. Roadmap exhausted → author 3-6 new steps from deferred items, issues and ideas. Low review findings become `autopilot-followup` issues, folded into later steps or into sweep steps (4-12 issues each).
