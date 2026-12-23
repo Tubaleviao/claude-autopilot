@@ -10,6 +10,7 @@ Copy `config.example.json` to `config.json` and edit. `u5` = % of the current 5h
 | `project_opts` | `{}` | Per-project options, keyed by project name (see below). |
 | `pr_scope` | `autopilot` | `autopilot`: only review your PRs on `autopilot/*` branches. Any other value: all your open PRs. |
 | `streak_limit` | 5 | After this many PRs in a row in one project, prefer other projects for new work. |
+| `max_open_prs` | 3 | Open PRs per project (parked ones excluded) at which no new work starts there. |
 | `starved_roadmap_days` | 3 | A project with no pending steps and no roadmap run for this long gets roadmap authoring first. |
 | `exhausted_hours` ✱ | 24 (6–72) | A project with nothing to do is skipped for this long, or until its roadmap changes. |
 
@@ -20,6 +21,7 @@ Copy `config.example.json` to `config.json` and edit. `u5` = % of the current 5h
 | `push_remote` | – | Work from a fork: push to this remote and open PRs against `origin`. |
 | `merge` | `true` | `false`: never merge; a clean PR is left `READY` for you. |
 | `author_roadmap` | `true` | `false`: never write new roadmap steps. |
+| `auto_resolve` | – | Settle mechanical merge conflicts without a review run: `generated` (paths, a trailing `/` means a folder) and `commands` (run after the merge to regenerate and validate). Roadmap index conflicts are settled by rule. |
 | `depends_on` | – | Another configured project whose work this one needs; autopilot files issues there instead of blocking. |
 | `context` | – | Text about that dependency, added to the prompts. |
 

@@ -18,6 +18,7 @@
   "exhausted_hours": 24,
   "pr_scope": "autopilot",
   "streak_limit": 5,
+  "max_open_prs": 3,
   "notify_telegram": true,
   "ramp_gain": 1.3,
   "max_runs_per_tick": 15,
@@ -36,6 +37,12 @@
   "digest_minutes": 60,
   "burn": false,
   "project_opts": {
+    "my-project": {
+      "auto_resolve": {
+        "generated": ["dist/"],
+        "commands": [["npm", "ci"], ["npm", "run", "generate"]]
+      }
+    },
     "another-project": {
       "roadmap": "docs/ROADMAP.md",
       "push_remote": "fork",

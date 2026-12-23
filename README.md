@@ -43,6 +43,8 @@ Rules:
 - **Trust**: only PRs by the `gh` user from same-repo branches (or the user's fork for `push_remote`) are reviewed/merged; roadmap mode reads only `@me` issues.
 - **Blocked**: a `BLOCKED` run parks the project until its roadmap file changes or `--unblock`.
 - **Streak**: after `streak_limit` (5) PRs in one project, it is skipped for new work until another project opens a PR.
+- **Open-PR limit**: at `max_open_prs` (3) in a project nothing new starts there, except the fix for a red default branch; an interrupted implement run is held until there is room. Enforced between runs; within a run the prompt states how many PRs may still be opened. Parked PRs do not count.
+- **Order**: PRs are reviewed oldest first. One stacked on another open PR waits for its base, then is moved to the default branch.
 - **Step claims** (no duplicate work with manual sessions): every Claude session on the machine shares claims in `~/.claude/claims/` via `~/.claude/bin/claim` (enforced by a global hook). Steps claimed by other sessions count as done in the pre-check and the implement prompt. The driver claims the pre-check's step as `autopilot:<project>` before launching, keeps it while a run will resume (`claim_resume_hours`, 168) and releases it when the run ends. Without the claim module, this is skipped.
 - **Starved roadmaps**: a project with no pending step and no roadmap run for `starved_roadmap_days` (3) gets one ahead of others.
 - **Per-project options** (`project_opts`): `roadmap` path; `push_remote` (work from a fork, cross-repo PRs, no upstream issues); `merge: false` (stop at `READY`); `author_roadmap: false`; `depends_on` + `context` (this repo's work needs another project first: files `autopilot-dependency` issues there and waits on them).
@@ -51,7 +53,8 @@ Rules:
 Reviews never wait for CI. On `CLEAN`, the driver checks the PR every tick with `gh` (no tokens):
 - green (or no checks after `ci_settle_minutes`) → squash-merge (`merge: false` → `READY`)
 - red → Haiku summarises the failed logs and the PR goes back to review; red only on jobs also failing on the default branch → wait
-- pending after `ci_timeout_minutes` (30) or merge conflict → back to review
+- merge conflict → with `project_opts.<project>.auto_resolve`, `conflicts.py` settles the roadmap index and generated files by rule and pushes, and CI judges the new head without a review run; any other conflict goes back to review
+- pending after `ci_timeout_minutes` (30) → back to review
 - default branch red for `main_red_fix_hours` (2) → next implement run fixes it first
 
 ## Resume
@@ -62,6 +65,6 @@ Each run has a known session id. A run cut off (time/usage limit, crash) or endi
 
 ## Telemetry, self-review, pruning
 - `runs.jsonl` (one row per run), `usage-log.jsonl` (one row per tick with the decision). `python3 analyze.py [--days 7]` summarises them.
-- Every `selfreview_days` (7) an Opus self-review runs. It may change at most 3 numeric config keys within `BOUNDS`; other edits are reverted and ideas go to `reports/<date>-selfreview.md`.
+- Once per weekly limit period (first GO tick after the weekly reset; every `selfreview_days` (7) if the reset time is unknown) an Opus self-review runs. It may change at most 3 numeric config keys within `BOUNDS`; other edits are reverted and ideas go to `reports/<date>-selfreview.md`.
 - After a self-review, logs older than `log_keep_days` (14) and data older than `data_keep_days` (90) are pruned (`--prune [--dry-run]` by hand).
 - Telegram: urgent events at once, routine ones batched every `digest_minutes` (60).
