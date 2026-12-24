@@ -37,7 +37,16 @@ def _selfreview_running():
         return False
 
 
-if "--lane" in sys.argv and sys.argv[sys.argv.index("--lane") + 1:][:1] != ["1"] and _selfreview_running():
+def _argv_lane():
+    for i, a in enumerate(sys.argv):
+        if a == "--lane" and i + 1 < len(sys.argv):
+            return sys.argv[i + 1]
+        if a.startswith("--lane="):
+            return a.split("=", 1)[1]
+    return "1"
+
+
+if _argv_lane() != "1" and _selfreview_running():
     raise SystemExit(0)
 if not (AP / "config.json").exists():
     raise SystemExit("config.json missing: copy config.example.json to config.json and edit it")
@@ -183,13 +192,14 @@ def fetch_usage():
 USAGE_CACHE_S = 120
 
 
-def fetch_usage_retry():
+def fetch_usage_retry(fresh=False):
     """fetch_usage, backing off once on HTTP 429 (back-to-back runs trip the rate limit). A read
-    another lane made in the last USAGE_CACHE_S seconds is reused instead of fetching again."""
+    another lane made in the last USAGE_CACHE_S seconds is reused instead of fetching again, unless
+    fresh (the read right after a run, which must come after it)."""
     cache = AP / "locks" / "usage.json"
     try:
         c = json.loads(cache.read_text())
-        if time.time() - c["at"] < USAGE_CACHE_S:
+        if not fresh and time.time() - c["at"] < USAGE_CACHE_S:
             return c["u"]
     except (OSError, ValueError, KeyError):
         pass
@@ -1130,7 +1140,7 @@ def record_run(proj, mode, marker, reason, sid, meta, u_before):
     """Append the run row; return the post-run usage ({} if the fetch failed) for reuse by the tick loop."""
     u_after = {}
     try:
-        u_after = fetch_usage_retry()
+        u_after = fetch_usage_retry(fresh=True)
     except Exception:
         pass
     row = dict(ts=int(time.time()), project=proj, mode=mode, marker=marker[:60], interrupted=reason,

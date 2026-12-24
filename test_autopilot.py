@@ -305,8 +305,10 @@ class Lanes(Turns):
         with mock.patch.object(ap, "fetch_usage", lambda: calls.append(1) or {"u5": len(calls)}):
             self.assertEqual(ap.fetch_usage_retry(), {"u5": 1})
             self.assertEqual(ap.fetch_usage_retry(), {"u5": 1})  # the other lane reuses the fresh read
+            self.assertEqual(ap.fetch_usage_retry(fresh=True), {"u5": 2})  # after a run: always fetched
+            self.assertEqual(ap.fetch_usage_retry(), {"u5": 2})
             with mock.patch.object(ap, "USAGE_CACHE_S", 0):
-                self.assertEqual(ap.fetch_usage_retry(), {"u5": 2})
+                self.assertEqual(ap.fetch_usage_retry(), {"u5": 3})
 
     def test_selfreview_stops_extra_lanes(self):
         self.assertFalse(ap._selfreview_running())
