@@ -23,6 +23,22 @@ import conflicts
 
 HOME = Path.home()
 AP = Path(__file__).resolve().parent
+
+
+def _selfreview_running():
+    """True while lane 1's self-review holds its lock: it may be editing this file and config.json."""
+    try:
+        with open(AP / "locks" / "_autopilot.lock", "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+
+
+if "--lane" in sys.argv and sys.argv[sys.argv.index("--lane") + 1:][:1] != ["1"] and _selfreview_running():
+    raise SystemExit(0)
 if not (AP / "config.json").exists():
     raise SystemExit("config.json missing: copy config.example.json to config.json and edit it")
 CFG = json.loads((AP / "config.json").read_text())
@@ -164,16 +180,35 @@ def fetch_usage():
                 r7=(r7 / 60 if r7 is not None else WEEK_H), ra7=ra7)
 
 
+USAGE_CACHE_S = 120
+
+
 def fetch_usage_retry():
-    """fetch_usage, backing off once on HTTP 429 (back-to-back runs trip the rate limit)."""
+    """fetch_usage, backing off once on HTTP 429 (back-to-back runs trip the rate limit). A read
+    another lane made in the last USAGE_CACHE_S seconds is reused instead of fetching again."""
+    cache = AP / "locks" / "usage.json"
     try:
-        return fetch_usage()
+        c = json.loads(cache.read_text())
+        if time.time() - c["at"] < USAGE_CACHE_S:
+            return c["u"]
+    except (OSError, ValueError, KeyError):
+        pass
+    try:
+        u = fetch_usage()
     except urllib.error.HTTPError as e:
         if e.code != 429:
             raise
         log("usage fetch 429; backing off 60s")
         time.sleep(60)
-        return fetch_usage()
+        u = fetch_usage()
+    try:
+        cache.parent.mkdir(exist_ok=True)
+        tmp = cache.with_name(f"usage.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(dict(at=time.time(), u=u)))
+        os.replace(tmp, cache)
+    except OSError:
+        pass
+    return u
 
 
 def simulated(s):
@@ -292,7 +327,9 @@ def load_state():
 
 
 def save_state(s):
-    STATE_F.write_text(json.dumps(s, indent=2))
+    tmp = STATE_F.with_name(STATE_F.name + f".{os.getpid()}.tmp")  # atomic: lanes read it unlocked
+    tmp.write_text(json.dumps(s, indent=2))
+    os.replace(tmp, STATE_F)
 
 
 def sh(cmd, cwd=None, check=True):
@@ -1597,13 +1634,17 @@ def main():
         return  # lane switched off: its cron line stays, silent
 
     if args.unblock:
+        book_acquire()
         s = load_state()
         e = s.get(args.unblock, {}).pop("human_blocked", None)
         save_state(s)
+        book_release()
         log(f"{'cleared' if e else 'no'} human_blocked park for {args.unblock}")
         return
     if args.prune:
+        book_acquire()
         prune(dry=args.dry_run)
+        book_release()
         return
     if (AP / "PAUSE").exists() and not args.force:
         log("PAUSE present, skipping")
@@ -1621,6 +1662,9 @@ def tick(args):
     # BURN never yields the tick: it loops until a limit, nothing-to-do or a failed run;
     # cron (flock) restarts it 10 min later.
     for n in (itertools.count() if args.burn else range(CFG["max_runs_per_tick"])):
+        if LANE > 1 and not free_projects([SELF]):
+            log("self-review running on lane 1; this lane stops")
+            return
         if code_sig() != START_SIG:  # a burn loop lives for hours: let cron start the new code
             log("autopilot.py/config.json changed since start; exiting so the next tick loads it")
             return

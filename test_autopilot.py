@@ -300,6 +300,19 @@ class Lanes(Turns):
         ap.drop_project("p")
         self.assertEqual(ap.free_projects(["p"]), ["p"])
 
+    def test_usage_read_shared_between_lanes(self):
+        calls = []
+        with mock.patch.object(ap, "fetch_usage", lambda: calls.append(1) or {"u5": len(calls)}):
+            self.assertEqual(ap.fetch_usage_retry(), {"u5": 1})
+            self.assertEqual(ap.fetch_usage_retry(), {"u5": 1})  # the other lane reuses the fresh read
+            with mock.patch.object(ap, "USAGE_CACHE_S", 0):
+                self.assertEqual(ap.fetch_usage_retry(), {"u5": 2})
+
+    def test_selfreview_stops_extra_lanes(self):
+        self.assertFalse(ap._selfreview_running())
+        self.other_lane_runs(ap.SELF)
+        self.assertTrue(ap._selfreview_running())
+
     def test_book_lock_reentrant_per_process(self):
         ap.book_acquire()
         ap.book_acquire()  # no deadlock: held already
