@@ -9,12 +9,13 @@ only when the pacing policy says go. See README.md.
   --simulate "u5=60 r5=20 u7=10 r7=96"   fake usage (r5 minutes, r7 hours)
   --force --project my-project [--mode implement|review|roadmap]   skip pacing
   --burn                            no pacing: run back-to-back until a hard limit (also config "burn")
+  --lane N                          a parallel lane (config "lanes"); lanes share state under one lock
 
 Merging is the driver's job: a clean review ends CLEAN, the driver polls CI on the
 head commit (no model tokens) and merges, or sends the PR back to review with a
 Haiku summary of the failed CI logs.
 """
-import argparse, functools, itertools, hashlib, json, os, re, shutil, statistics, subprocess, sys, time, urllib.error, urllib.request, uuid
+import argparse, fcntl, functools, itertools, hashlib, json, os, re, shutil, statistics, subprocess, sys, time, urllib.error, urllib.request, uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -57,7 +58,62 @@ WINDOW_H = 5.0
 
 
 def log(msg):
-    print(f"{datetime.now().isoformat(timespec='seconds')} {msg}", flush=True)
+    tag = f"[L{LANE}] " if LANE > 1 else ""
+    print(f"{datetime.now().isoformat(timespec='seconds')} {tag}{msg}", flush=True)
+
+
+# ---------- lanes ----------
+# Each lane is its own cron process. Bookkeeping (state.json, CI gate, merges, digest) runs under one
+# shared lock, released only while `claude -p` runs, so lanes overlap in model runs and nowhere else.
+# A project lock held for the whole run keeps one run per project (its worktree, its open-PR limit).
+LANE = 1
+_BOOK, _PROJ_LOCKS = [None], {}
+
+
+def _lockfile(name):
+    (AP / "locks").mkdir(exist_ok=True)
+    return open(AP / "locks" / f"{name}.lock", "w")
+
+
+def book_acquire():
+    if _BOOK[0] is None:
+        f = _lockfile("book")
+        fcntl.flock(f, fcntl.LOCK_EX)
+        _BOOK[0] = f
+
+
+def book_release():
+    f, _BOOK[0] = _BOOK[0], None
+    if f:
+        f.close()
+
+
+def take_project(proj):
+    """Lock proj for this lane's run; False when another lane is running it."""
+    f = _lockfile(proj)
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.close()
+        return False
+    _PROJ_LOCKS[proj] = f
+    return True
+
+
+def drop_project(proj):
+    f = _PROJ_LOCKS.pop(proj, None)
+    if f:
+        f.close()
+
+
+def free_projects(projects):
+    """The projects no other lane is running now."""
+    out = []
+    for p in projects:
+        if take_project(p):
+            drop_project(p)
+            out.append(p)
+    return out
 
 
 # ---------- usage ----------
@@ -1241,7 +1297,7 @@ def hold_or_release(state, projects):
 
 def find_pending(state, projects):
     """First interrupted session still worth resuming (priority order)."""
-    for proj in [*projects, SELF]:
+    for proj in [*projects, *([SELF] if LANE == 1 else [])]:  # self-review only on lane 1
         p = state.get(proj, {}).get("pending")
         if not p:
             continue
@@ -1290,7 +1346,7 @@ def by_turn(projects):
 def choose_work(state, args, reviews_only=False):
     """(project, mode, extra) for the next run, or None. reviews_only: the budget left is too short
     for a new step, so projects without a PR to review pass their turn."""
-    projects = [args.project] if args.project else by_turn(CFG["projects"])
+    projects = [args.project] if args.project else by_turn(free_projects(CFG["projects"]))
     if reviews_only:
         return _choose_work(state, args, [], projects)
     hot = None if args.project else streak_project()
@@ -1391,7 +1447,7 @@ _LAST_USAGE = [{}]  # usage read right after the last run: reused by the next lo
 def pick_and_run(minutes, args, u_before):
     """Run one unit of work. Return True if a run finished normally."""
     state = load_state()
-    projects = [args.project] if args.project else CFG["projects"]
+    projects = [args.project] if args.project else free_projects(CFG["projects"])
     if not args.force:
         hold_or_release(state, projects)
     pend = find_pending(state, projects)
@@ -1404,7 +1460,7 @@ def pick_and_run(minutes, args, u_before):
             # A short resume answers INCOMPLETE within seconds and burns max_resumes: wait for a real budget.
             log(f"only {minutes:.0f}m budget (< min_step_minutes {floor}); resume of {proj}/{mode} waits")
             return False
-    elif args.mode == "selfreview" or (not args.mode and selfreview_due(state, u_before)):
+    elif args.mode == "selfreview" or (not args.mode and LANE == 1 and selfreview_due(state, u_before)):
         proj, mode, extra = SELF, "selfreview", prepare_selfreview()
     else:
         floor = CFG.get("min_step_minutes", 30)
@@ -1426,6 +1482,17 @@ def pick_and_run(minutes, args, u_before):
             notify(f"{proj}: no pending roadmap step (Haiku pre-check); implement skipped")
             _LAST_USAGE[0] = u_before
             return True
+    if not take_project(proj):
+        log(f"{proj} is running in another lane")
+        return False
+    try:
+        return _run_chosen(proj, mode, extra, resume, minutes, u_before, state)
+    finally:
+        drop_project(proj)
+
+
+def _run_chosen(proj, mode, extra, resume, minutes, u_before, state):
+    """Launch the chosen run (its project lock held) and record how it ended."""
     default = None if mode == "selfreview" else repo_info(proj)[2]
     slug = None if mode == "selfreview" else repo_info(proj)[1]
     if mode == "review" and not resume:  # count the iteration at launch
@@ -1433,7 +1500,11 @@ def pick_and_run(minutes, args, u_before):
         save_state(state)
 
     t0 = time.time()
-    marker, reason, sid, meta = run_claude(proj, mode, minutes, extra, resume)
+    book_release()  # other lanes may do their bookkeeping and start their runs meanwhile
+    try:
+        marker, reason, sid, meta = run_claude(proj, mode, minutes, extra, resume)
+    finally:
+        book_acquire()
     _LAST_USAGE[0] = record_run(proj, mode, marker, reason, sid, meta, u_before)
     state = load_state()
     if mode == "implement" and claims:
@@ -1517,8 +1588,13 @@ def main():
     ap.add_argument("--unblock", metavar="PROJECT", help="clear a human_blocked park set by a BLOCKED run")
     ap.add_argument("--burn", action="store_true",
                     help="no pacing: run back-to-back until max_u5/max_u7 (same as config \"burn\": true)")
+    ap.add_argument("--lane", type=int, default=1, help="parallel lane number (config \"lanes\")")
     args = ap.parse_args()
     args.burn = args.burn or bool(CFG.get("burn"))
+    global LANE
+    LANE = args.lane
+    if LANE > CFG.get("lanes", 1):
+        return  # lane switched off: its cron line stays, silent
 
     if args.unblock:
         s = load_state()
@@ -1532,11 +1608,13 @@ def main():
     if (AP / "PAUSE").exists() and not args.force:
         log("PAUSE present, skipping")
         return
+    book_acquire()
     try:
         tick(args)
     finally:
         if not (args.dry_run or args.simulate):
             flush_digest()
+        book_release()
 
 
 def tick(args):
@@ -1562,11 +1640,13 @@ def tick(args):
             go, mode, reason, minutes = decide_burn(u)
         else:
             go, mode, reason, minutes = decide(u, k)
-        if not args.simulate:
+        if LANE > 1 and go and mode not in ("burn", "saturate", "force"):
+            go, reason = False, f"lane {LANE} runs only in burn/saturate ({mode})"
+        if not args.simulate and LANE == 1:  # one usage row per tick: k is learned from them
             append_usage(dict(u, go=go, mode=mode, reason=(reason or "")[:100]))
         if not (args.dry_run or args.simulate):  # merging spends no budget: gate CI on every tick
             try:
-                process_ci_waits([args.project] if args.project else CFG["projects"])
+                process_ci_waits([args.project] if args.project else free_projects(CFG["projects"]))
             except Exception as e:
                 log(f"ci gate failed: {e}")
         r5 = "none" if u["r5"] is None else f"{u['r5']:.0f}m"

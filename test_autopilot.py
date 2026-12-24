@@ -1,5 +1,5 @@
 """python3 -m unittest test_autopilot   (no network, no model runs)"""
-import subprocess, tempfile, time, types, unittest
+import subprocess, sys, tempfile, time, types, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -276,6 +276,44 @@ class Turns(DriverBase):
         self.assertEqual(self.next(reviews_only=True), ("p", "review"))
         self.prs = []
         self.assertIsNone(self.next(reviews_only=True))
+
+
+class Lanes(Turns):
+    """A project locked by another lane (another process) is skipped everywhere."""
+
+    def other_lane_runs(self, proj):
+        import fcntl
+        (ap.AP / "locks").mkdir(exist_ok=True)
+        f = open(ap.AP / "locks" / f"{proj}.lock", "w")  # a separate open file = a separate lock holder
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.addCleanup(f.close)
+
+    def test_busy_project_skipped(self):
+        self.assertEqual(self.next(), ("p", "review"))
+        self.other_lane_runs("p")
+        self.assertEqual(ap.free_projects(["p", "q"]), ["q"])
+        self.assertEqual(self.next(), ("q", "implement"))
+        self.assertFalse(ap.take_project("p"))
+
+    def test_own_lock_is_released(self):
+        self.assertTrue(ap.take_project("p"))
+        ap.drop_project("p")
+        self.assertEqual(ap.free_projects(["p"]), ["p"])
+
+    def test_book_lock_reentrant_per_process(self):
+        ap.book_acquire()
+        ap.book_acquire()  # no deadlock: held already
+        ap.book_release()
+        ap.book_release()
+
+
+class LaneGate(unittest.TestCase):
+    def test_off_lane_exits_before_work(self):
+        with mock.patch.object(sys, "argv", ["autopilot.py", "--lane", "2"]), \
+                mock.patch.dict(ap.CFG, {"lanes": 1}), mock.patch.object(ap, "tick") as t:
+            ap.main()
+        t.assert_not_called()
+        ap.LANE = 1
 
 
 class Checkpoint(unittest.TestCase):

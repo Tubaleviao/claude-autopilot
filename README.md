@@ -14,6 +14,8 @@ Needs Python 3.9+, `gh` logged in, and Claude Code logged in with a Pro/Max subs
 
        */10 * * * * PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin HOME=$HOME flock -n /path/to/claude-autopilot/lock python3 /path/to/claude-autopilot/autopilot.py >> /path/to/claude-autopilot/logs/tick.log 2>&1
 
+For a second lane add the same line with `lock2` and `--lane 2`, and set `"lanes": 2`.
+
 `touch PAUSE` disables it; `--force --project X --mode implement` runs now; `--unblock X` releases a BLOCKED park.
 
 ## Claude usage limits
@@ -32,6 +34,7 @@ Simulated week with no manual usage (one setup, k = 0.10, work always available;
 - **Weekly cap**: never above linear pace + `pace_margin`. **Intra-window pace line**: `u5` stays ≤ `100*elapsed_share + u5_pace_margin`, so the rest of the window stays free for you (SATURATE exempt).
 - **BURN** (`"burn": true` or `--burn`): spend as fast as possible until `max_u5`/`max_u7`; no headroom left for you.
 - Runs go back-to-back within a tick (`max_runs_per_tick`), re-reading usage after each. No new step starts with less than `min_step_minutes` (30) left.
+- **Lanes** (`lanes`, default 1): with spare budget (BURN/SATURATE) several runs go at once, one per project. Each lane is its own cron line (`autopilot.py --lane 2`, own flock file). Lanes share state, CI gating, merges and the digest under one lock (`locks/book.lock`) released only while `claude -p` runs; a project lock (`locks/<project>.lock`) keeps a project to one run, and other lanes skip it. Both lanes may start a run just below `max_u5`, so a window can overshoot by one run (cut-off runs resume).
 
 ## What it works on
 Projects take turns: the one whose last run is oldest goes first, and one with nothing to do passes. On its turn a project gets one run:
