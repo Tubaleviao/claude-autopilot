@@ -37,6 +37,7 @@ Copy `config.example.json` to `config.json` and edit. `u5` = % of the current 5h
 | `max_u5` / `max_u7` | 97 / 98 | Hard stops for the window and the week, also in burn mode. |
 | `default_k` ✱ | 0.12 (0.05–0.3) | Weekly % per 1% of a window, used until enough data in `usage-log.jsonl` to learn it. |
 | `burn` | `false` | Spend as fast as possible, ignoring pacing (same as `--burn`). |
+| `lanes` | 1 | Model runs at once. Lane N is a cron line with `--lane N` and its own flock file; lanes above this value exit at once. Lanes above 1 run only in BURN/SATURATE and never self-review. |
 
 ## Runs
 | Key | Default | Meaning |
