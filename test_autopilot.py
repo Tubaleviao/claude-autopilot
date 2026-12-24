@@ -35,6 +35,31 @@ class Roadmap(unittest.TestCase):
                 conflicts.merge_roadmap(self.base, branch, main)
 
 
+H = "keys,en,pt_BR\n"
+
+
+class MergeKeyed(unittest.TestCase):
+    def test_both_sides_add_and_edit(self):
+        base = H + "a,A,A\nb,B,B\nc,C,C\n"
+        branch = H + "a,A,A\nb,B,B\nb2,\"two\nlines\",X\nc,C,C\n"   # adds b2 (multi-line field)
+        main = H + "a,A1,A1\nb,B,B\nc,C,C\nd,D,D\n"                  # edits a, adds d
+        self.assertEqual(conflicts.merge_keyed(base, branch, main),
+                         H + "a,A1,A1\nb,B,B\nb2,\"two\nlines\",X\nc,C,C\nd,D,D\n")
+
+    def test_delete_and_new_file(self):
+        self.assertEqual(conflicts.merge_keyed(H + "a,A,A\nb,B,B\n", H + "a,A,A\n", H + "a,A,A\nb,B,B\nc,C,C\n"),
+                         H + "a,A,A\nc,C,C\n")
+        self.assertEqual(conflicts.merge_keyed("", H + "x,X,X\n", H + "y,Y,Y\n"), H + "y,Y,Y\nx,X,X\n")
+
+    def test_refusals(self):
+        base = H + "a,A,A\n"
+        for branch, main, why in ((H + "a,1,1\n", H + "a,2,2\n", "both sides"),
+                                  ("keys,en\na,A\n", base, "header"),
+                                  (H + "a,A,A\na,B,B\n", base, "duplicate")):
+            with self.assertRaisesRegex(conflicts.Refused, why):
+                conflicts.merge_keyed(base, branch, main)
+
+
 class Resolve(unittest.TestCase):
     def setUp(self):
         td = tempfile.TemporaryDirectory()
@@ -86,6 +111,11 @@ class Resolve(unittest.TestCase):
             with self.assertRaisesRegex(conflicts.Refused, "conflicts in code"):
                 self.go(sha)
         self.assertEqual(self.g("ls-remote", "origin", "refs/heads/pr").split()[0], sha)
+
+    def test_keyed_settled(self):
+        sha = self.fork({"ui.csv": H + "a,A,A\nb,B,B\n"}, {"ui.csv": H + "a,A,A\nc,C,C\n"})
+        new = conflicts.resolve(self.repo, self.t / "wt", "main", "pr", sha, "R.md", {"keyed": ["ui.csv"]})
+        self.assertEqual(self.g("show", f"{new}:ui.csv") + "\n", H + "a,A,A\nb,B,B\nc,C,C\n")
 
     def test_moved_head_refused(self):
         self.fork({"gen": "pr\n"}, {"gen": "main\n"})

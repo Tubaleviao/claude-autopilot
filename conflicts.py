@@ -4,9 +4,11 @@ Every phase PR edits the same two places of the roadmap (the "Phases ... are don
 priority table) and the same generated files, so each merge used to put every other open PR in
 conflict. resolve() merges the default branch into the PR branch, settles those by rule,
 regenerates the generated files and pushes. Anything else is refused, for a review run to handle.
-Configured per project: project_opts.<proj>.auto_resolve = {"generated": [...], "commands": [[...]]}.
+Configured per project: project_opts.<proj>.auto_resolve = {"generated": [...], "keyed": [...],
+"commands": [[...]]}. "keyed" lists CSV files with one row per key in the first column (translation
+catalogs): their conflicts are settled row by row.
 """
-import re, subprocess, tempfile
+import csv, re, subprocess, tempfile
 from pathlib import Path
 
 ROW = re.compile(r"^\|\s*\d+\s*\|\s*([^|\s]+)\s*\|(.*)\|\s*$")
@@ -73,6 +75,56 @@ def merge_roadmap(base, branch, main):
     return r.stdout
 
 
+def _records(text):
+    """(header, [(key, raw record)]) of a CSV text; a quoted field may span lines."""
+    recs, cur = [], ""
+    for line in text.splitlines(keepends=True):
+        cur += line
+        if cur.count('"') % 2 == 0:
+            recs.append(cur)
+            cur = ""
+    if cur:
+        recs.append(cur)
+    recs = [r if r.endswith("\n") else r + "\n" for r in recs if r.strip()]
+    if not recs:
+        return "", []
+    rows = [(next(csv.reader([r.rstrip("\r\n")]), [""])[0], r) for r in recs[1:]]
+    if len({k for k, _ in rows}) != len(rows):
+        raise Refused("keyed file has duplicate keys")
+    return recs[0], rows
+
+
+def merge_keyed(base, branch, main):
+    """Three-way merge of a keyed CSV, row by row: main's order, rows new on the branch placed after
+    the row before them on the branch. A row both sides changed differently is refused."""
+    (hb, b), (ho, o), (ht, t) = _records(base), _records(branch), _records(main)
+    if not ho == ht == (hb or ht):
+        raise Refused("keyed file header changed")
+    b, o, t = dict(b), o, t
+    od, td = dict(o), dict(t)
+    out = {}
+    for k in list(td) + [k for k in od if k not in td] + [k for k in b if k not in od and k not in td]:
+        x, y, z = b.get(k), od.get(k), td.get(k)
+        if y == z:
+            v = y
+        elif y == x:
+            v = z
+        elif z == x:
+            v = y
+        else:
+            raise Refused(f"keyed row {k} changed on both sides")
+        if v is not None:
+            out[k] = v
+    order = [k for k in td if k in out]
+    prev = None
+    for k, _ in o:
+        if k in out and k not in order:
+            order.insert(order.index(prev) + 1 if prev in order else len(order), k)
+        if k in order:
+            prev = k
+    return ht + "".join(out[k] for k in order)
+
+
 def conflicts(repo, default, branch):
     """True when origin/<branch> does not merge cleanly with origin/<default>. Fetches both."""
     git(repo, "fetch", "-q", "origin", default, branch)
@@ -82,6 +134,7 @@ def conflicts(repo, default, branch):
 def resolve(repo, wt, default, branch, sha, roadmap, opts, push=True):
     """Merge origin/<default> into the PR branch and push; return the new head sha or raise Refused."""
     generated = opts.get("generated", [])
+    keyed = opts.get("keyed", [])
 
     def is_generated(p):
         return any(p == g or (g.endswith("/") and p.startswith(g)) for g in generated)
@@ -97,13 +150,16 @@ def resolve(repo, wt, default, branch, sha, roadmap, opts, push=True):
     try:
         git(wt, "merge", "--no-commit", "--no-ff", f"origin/{default}", ok=(0, 1))
         bad = git(wt, "diff", "--name-only", "--diff-filter=U").stdout.split("\n")[:-1]
-        other = [p for p in bad if p != roadmap and not is_generated(p)]
+        other = [p for p in bad if p != roadmap and p not in keyed and not is_generated(p)]
         if other:
             raise Refused("conflicts in " + ", ".join(other[:8]))
         for p in bad:
             if p == roadmap:
                 sides = [git(wt, "show", f":{n}:{p}").stdout for n in (1, 2, 3)]
                 (Path(wt) / p).write_text(merge_roadmap(*sides))
+            elif p in keyed:
+                sides = [git(wt, "show", f":{n}:{p}", ok=(0, 128)).stdout for n in (1, 2, 3)]
+                (Path(wt) / p).write_text(merge_keyed(*sides))
             else:
                 git(wt, "checkout", "--theirs", "--", p)
             git(wt, "add", "--", p)
@@ -117,7 +173,7 @@ def resolve(repo, wt, default, branch, sha, roadmap, opts, push=True):
         if stray:
             raise Refused("regenerating changed " + ", ".join(stray[:8]))
         git(wt, "add", "-A")
-        git(wt, "commit", "-q", "-m", f"Merge {default} into {branch}\n\nRoadmap index and generated files "
+        git(wt, "commit", "-q", "-m", f"Merge {default} into {branch}\n\nRoadmap index, keyed catalogs and generated files "
             "settled by the autopilot driver.")
         new = git(wt, "rev-parse", "HEAD").stdout.strip()
         if push:  # never forced: a branch that moved meanwhile refuses the push

@@ -21,7 +21,7 @@ Copy `config.example.json` to `config.json` and edit. `u5` = % of the current 5h
 | `push_remote` | – | Work from a fork: push to this remote and open PRs against `origin`. |
 | `merge` | `true` | `false`: never merge; a clean PR is left `READY` for you. |
 | `author_roadmap` | `true` | `false`: never write new roadmap steps. |
-| `auto_resolve` | – | Settle mechanical merge conflicts without a review run: `generated` (paths, a trailing `/` means a folder) and `commands` (run after the merge to regenerate and validate). Roadmap index conflicts are settled by rule. |
+| `auto_resolve` | – | Settle mechanical merge conflicts without a review run: `generated` (paths, a trailing `/` means a folder), `keyed` (CSV files with one row per key in the first column, such as translation catalogs: merged row by row, refused when both sides change the same row) and `commands` (run after the merge to regenerate and validate). Roadmap index conflicts are settled by rule. |
 | `depends_on` | – | Another configured project whose work this one needs; autopilot files issues there instead of blocking. |
 | `context` | – | Text about that dependency, added to the prompts. |
 
