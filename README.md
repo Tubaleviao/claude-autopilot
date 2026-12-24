@@ -53,7 +53,7 @@ Rules:
 Reviews never wait for CI. On `CLEAN`, the driver checks the PR every tick with `gh` (no tokens):
 - green (or no checks after `ci_settle_minutes`) → squash-merge (`merge: false` → `READY`)
 - red → Haiku summarises the failed logs and the PR goes back to review; red only on jobs also failing on the default branch → wait
-- merge conflict → with `project_opts.<project>.auto_resolve`, `conflicts.py` settles the roadmap index and generated files by rule and pushes, and CI judges the new head without a review run; any other conflict goes back to review
+- merge conflict → with `project_opts.<project>.auto_resolve`, `conflicts.py` settles the roadmap index, keyed CSV catalogs and generated files by rule and pushes, and CI judges the new head without a review run; any other conflict goes back to review
 - pending after `ci_timeout_minutes` (30) → back to review
 - default branch red for `main_red_fix_hours` (2) → next implement run fixes it first
 

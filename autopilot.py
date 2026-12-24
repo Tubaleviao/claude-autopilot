@@ -794,8 +794,9 @@ def retarget(proj, pr):
             "--json", "number", "--jq", "length"], check=False)
     if n in ("", "0"):
         return False
-    r = subprocess.run(["gh", "pr", "edit", str(pr["number"]), "-R", slug, "--base", default],
-                       capture_output=True, text=True)
+    # REST, not `gh pr edit`: that one fails on repos with classic Projects GraphQL deprecation errors
+    r = subprocess.run(["gh", "api", "-X", "PATCH", f"repos/{slug}/pulls/{pr['number']}", "-f", f"base={default}",
+                        "--silent"], capture_output=True, text=True)
     log(f"{proj} PR #{pr['number']}: retarget to {default} {'ok' if not r.returncode else r.stderr.strip()[:200]}")
     return r.returncode == 0
 
