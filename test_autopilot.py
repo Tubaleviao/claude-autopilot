@@ -260,6 +260,48 @@ class BillingBypass(unittest.TestCase):
                          ("fail", ["2"]))
         self.assertEqual(self.status("2999-01-01", {"1": []}), ("fail", ["1"]))
 
+    def test_bad_date_is_off(self):
+        for bad in ("never", "2999/01/01", 2999):
+            self.assertEqual(self.status(bad, {"1": [self.BILLING]}), ("fail", ["1"]))
+
+    def main(self, notes):
+        """(main_ci, main_red afterwards) for a branch known red in job `old`, newest run failing per notes."""
+        def sh(cmd, **kw):
+            if cmd[1:3] == ["run", "list"]:
+                return json.dumps([dict(databaseId=9, workflowName="CI", conclusion="failure")])
+            if cmd[1:3] == ["run", "view"]:
+                return json.dumps(dict(jobs=[dict(name=j, conclusion="failure", url=f"https://x/actions/runs/9/job/{j}")
+                                             for j in notes]))
+            return json.dumps(notes[cmd[2].split("/")[-2]])
+        st = {"main_red": dict(since=0, names=["old"], jobs=[])}
+        with mock.patch.object(ap, "sh", sh), mock.patch.object(ap, "log", lambda m: None), \
+             mock.patch.object(ap, "repo_info", lambda p: (None, "o/p", "main")), \
+             mock.patch.dict(ap._MAIN_CI, clear=True):
+            ap.track_main_ci(st, "p")
+            return ap.main_ci("p"), st["main_red"]["names"], ap.main_fix_due({"p": st}, "p") if not ap.main_ci("p") else "due"
+
+    def test_refused_main_run_changes_nothing(self):
+        self.assertEqual(self.main({"1": [self.BILLING]}), (None, ["old"], None))
+
+    def test_real_main_failure_is_red(self):
+        failed, names, _ = self.main({"1": [self.BILLING], "2": ["exit code 1"]})
+        self.assertEqual(([j["name"] for j in failed], names), (["2"], ["2"]))
+
+    def test_refused_checks_are_rerun_hourly(self):
+        calls, notes = [], {"1": [self.BILLING], "2": ["exit code 1"]}
+        def sh(cmd, **kw):
+            if cmd[1:3] == ["run", "rerun"]:
+                return calls.append(cmd[3]) or ""
+            return json.dumps(notes[cmd[2].split("/")[-2]])
+        bad = [dict(name=j, url=f"https://x/actions/runs/9/job/{j}") for j in notes]
+        with mock.patch.object(ap, "sh", sh), mock.patch.object(ap, "log", lambda m: None), \
+             mock.patch.object(ap, "repo_info", lambda p: (None, "o/p", "main")):
+            w = dict(sha="s", since=0)
+            self.assertTrue(ap.rerun_refused("p", 1, w, bad[:1]))
+            self.assertTrue(ap.rerun_refused("p", 1, w, bad[:1]))
+            self.assertFalse(ap.rerun_refused("p", 1, w, bad))
+        self.assertEqual(calls, ["9"])
+
 
 class Turns(DriverBase):
     """Two projects: p has a review queue, q has none."""

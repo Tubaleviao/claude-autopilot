@@ -15,6 +15,7 @@ Merging is the driver's job: a clean review ends CLEAN, the driver polls CI on t
 head commit (no model tokens) and merges, or sends the PR back to review with a
 Haiku summary of the failed CI logs.
 """
+import datetime
 import argparse, fcntl, functools, itertools, hashlib, json, os, re, shutil, statistics, subprocess, sys, time, urllib.error, urllib.request, uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -775,7 +776,27 @@ def billing_bypass():
     """True until the local date in config `ci_billing_bypass_until` (YYYY-MM-DD, exclusive): checks that
     never started over billing do not hold a reviewed PR. Checks that ran and failed still do."""
     until = CFG.get("ci_billing_bypass_until")
-    return bool(until) and time.strftime("%Y-%m-%d") < until
+    if not until:
+        return False
+    try:
+        return datetime.now() < datetime.strptime(until, "%Y-%m-%d")
+    except (TypeError, ValueError):
+        log(f"config ci_billing_bypass_until: {until!r} is not a YYYY-MM-DD date; ignored")
+        return False
+
+
+def rerun_refused(proj, num, wait, failed):
+    """When every failed check of a PR was refused over billing, no review can help: ask GitHub to run them
+    again, at most hourly, and keep waiting. Returns False when any of them really ran."""
+    _, slug, _ = repo_info(proj)
+    if not failed or not all(not_started_for_billing(slug, c) for c in failed):
+        return False
+    if time.time() - wait.get("rerun", 0) >= 3600:
+        wait["rerun"] = wait["since"] = time.time()
+        for run in sorted({m.group(1) for c in failed if (m := re.search(r"/runs/(\d+)/", c.get("url") or ""))}):
+            sh(["gh", "run", "rerun", run, "-R", slug, "--failed"], check=False)
+        log(f"{proj} PR #{num}: CI was refused over billing; asked GitHub to run it again")
+    return True
 
 
 def ci_status(proj, num, sha, since):
@@ -856,7 +877,8 @@ _MAIN_CI = {}  # proj -> (fetched_at, result): a burn loop calls this every few 
 
 def main_ci(proj):
     """Failed jobs ([{name, url}], [] when green) of the latest completed push run of each workflow
-    on the default branch; None when gh fails (callers keep what they knew)."""
+    on the default branch; None when gh fails or GitHub refused the jobs over billing (callers keep
+    what they knew)."""
     hit = _MAIN_CI.get(proj)
     if hit and time.time() - hit[0] < 300:
         return hit[1]
@@ -875,8 +897,11 @@ def main_ci(proj):
             jobs = json.loads(sh(["gh", "run", "view", str(r["databaseId"]), "-R", slug, "--json", "jobs"]))
             failed += [dict(name=j["name"], url=j.get("url")) for j in jobs.get("jobs", [])
                        if j.get("conclusion") in ("failure", "timed_out")]
-        # no code change can fix a job GitHub never started
-        failed = [j for j in failed if not not_started_for_billing(slug, j)]
+        ran = [j for j in failed if not not_started_for_billing(slug, j)]
+        if failed and not ran:  # refused over billing: says nothing about the branch, red or green
+            _MAIN_CI[proj] = (time.time(), None)
+            return None
+        failed = ran
     except (RuntimeError, ValueError, KeyError) as e:
         log(f"main CI check {proj} failed: {e}")
         return None
@@ -908,6 +933,8 @@ def main_fix_due(state, proj):
     open autopilot PR already fixes it; else None."""
     red = state.get(proj, {}).get("main_red")
     if not red or time.time() - red["since"] < CFG.get("main_red_fix_hours", 2) * 3600:
+        return None
+    if main_ci(proj) is None:  # cannot tell whether it is still red: do not spend a run on it
         return None
     default = repo_info(proj)[2]
     if any(p["title"].lower().startswith(f"fix {default} ci") for p in open_prs(proj, include_parked=True)):
@@ -995,6 +1022,9 @@ def process_ci_waits(projects):
                     gate_row(proj, key, "WAITING", "main also red: " + ", ".join(w["main_red"]))
                     notify(f"{proj} PR #{key}: CI fails only where {default} also fails; waiting for {default}")
                     changed = True
+                continue
+            if res == "fail" and rerun_refused(proj, key, w, failed):
+                changed = True
                 continue
             if res == "gone":  # closed, merged by hand, or new commits: nothing to gate
                 log(f"ci gate {proj} #{key}: PR closed or head moved; dropping wait")
