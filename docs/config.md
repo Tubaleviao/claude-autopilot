@@ -62,6 +62,7 @@ Copy `config.example.json` to `config.json` and edit. `u5` = % of the current 5h
 | Key | Default | Meaning |
 |---|---|---|
 | `ci_timeout_minutes` | 30 | CI still pending after this → back to review. |
+| `ci_billing_bypass_until` | none | `YYYY-MM-DD`: before this date, checks GitHub never started over billing or the spending limit do not hold a reviewed PR. Checks that ran and failed still do. Without it (or after the date) the driver asks GitHub to re-run refused checks hourly and the PR waits. |
 | `ci_settle_minutes` | 5 | With no checks reported after this, treat the PR as green. |
 | `main_red_fix_hours` | 2 | Default branch red this long → next implement run fixes it first. |
 

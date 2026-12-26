@@ -562,6 +562,14 @@ def overrides(proj, slug, default, mode):
                          "--title \"<step title>\" --by autopilot` (phase id like 247, A49, 11b; the driver may "
                          "already hold it for you, which is fine). If it prints TAKEN, treat that step as done "
                          "and pick the next one. Put `Phase <id>` in the PR title.")
+    if mode == "review" and billing_bypass():
+        rules.append(
+            "- GitHub Actions may refuse to start jobs over the account's billing or spending limit (annotation "
+            "\"The job was not started because ...\"). The owner accepted that until "
+            f"{CFG['ci_billing_bypass_until']}: a check that never started is NOT a finding, even when CI STATUS "
+            "lists it. Do not open or update issues about it and never finish BLOCKED for it. Checks that did run "
+            "and failed are findings as usual. Your local run may be the only test before the merge: run every "
+            "check of the workflow files that can run on this machine, and name those that could not in your answer.")
     dep = popt(proj, "depends_on")
     if dep:
         dslug = repo_info(dep)[1]
@@ -747,6 +755,50 @@ def conflict_text(default, why):
 CI_OK = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 
 
+def not_started_for_billing(slug, check):
+    """True when GitHub refused to start this Actions job over billing or the spending limit (its only
+    failure annotation says so): no code ran, so the red check says nothing about the commit."""
+    m = re.search(r"/job/(\d+)", check.get("url") or "")
+    if not m:
+        return False
+    out = sh(["gh", "api", f"repos/{slug}/check-runs/{m.group(1)}/annotations", "--jq",
+              '[.[] | select(.annotation_level == "failure") | .message]'], check=False)
+    try:
+        notes = json.loads(out)
+    except ValueError:
+        return False
+    return bool(notes) and all(n.startswith("The job was not started because") and
+                               ("payments" in n or "spending limit" in n) for n in notes)
+
+
+def billing_bypass():
+    """True until the local date in config `ci_billing_bypass_until` (YYYY-MM-DD, exclusive): checks that
+    never started over billing do not hold a reviewed PR. Checks that ran and failed still do."""
+    until = CFG.get("ci_billing_bypass_until")
+    if not until:
+        return False
+    try:
+        return datetime.now() < datetime.strptime(until, "%Y-%m-%d")
+    except (TypeError, ValueError):
+        log(f"config ci_billing_bypass_until: {until!r} is not a YYYY-MM-DD date; ignored")
+        return False
+
+
+def rerun_refused(proj, num, wait, failed):
+    """When every failed check of a PR was refused over billing, no review can help: ask GitHub to run them
+    again, at most hourly, and keep waiting. Returns False when any of them really ran."""
+    _, slug, _ = repo_info(proj)
+    if not failed or not all(not_started_for_billing(slug, c) for c in failed):
+        return False
+    if time.time() - wait.get("rerun", 0) >= 3600:
+        wait["rerun"] = wait["since"] = time.time()
+        for run in sorted({m.group(1) for c in failed if (m := re.search(r"/runs/(\d+)/", c.get("url") or ""))}):
+            r = subprocess.run(["gh", "run", "rerun", run, "-R", slug, "--failed"], capture_output=True, text=True)
+            log(f"{proj} PR #{num}: CI run {run} was refused over billing; re-run "
+                + ("requested" if not r.returncode else f"failed: {r.stderr.strip()[:200]}"))
+    return True
+
+
 def ci_status(proj, num, sha, since):
     """('pass' | 'fail' | 'pending', failed check rows) for PR num's checks on head `sha`."""
     _, slug, _ = repo_info(proj)
@@ -774,6 +826,11 @@ def ci_status(proj, num, sha, since):
             pending = pending or not fork_ok
         elif c.get("conclusion") not in CI_OK:
             failed.append(dict(name=c.get("name"), url=c.get("detailsUrl"), conclusion=c.get("conclusion")))
+    if failed and billing_bypass():
+        ran = [c for c in failed if not not_started_for_billing(slug, c)]
+        if len(ran) < len(failed):
+            log(f"{proj} PR #{num}: {len(failed) - len(ran)} check(s) never started (GitHub billing); ignored")
+        failed = ran
     if failed:
         return "fail", failed
     if pending:
@@ -820,7 +877,8 @@ _MAIN_CI = {}  # proj -> (fetched_at, result): a burn loop calls this every few 
 
 def main_ci(proj):
     """Failed jobs ([{name, url}], [] when green) of the latest completed push run of each workflow
-    on the default branch; None when gh fails (callers keep what they knew)."""
+    on the default branch; None when gh fails or GitHub refused the jobs over billing (callers keep
+    what they knew)."""
     hit = _MAIN_CI.get(proj)
     if hit and time.time() - hit[0] < 300:
         return hit[1]
@@ -839,6 +897,11 @@ def main_ci(proj):
             jobs = json.loads(sh(["gh", "run", "view", str(r["databaseId"]), "-R", slug, "--json", "jobs"]))
             failed += [dict(name=j["name"], url=j.get("url")) for j in jobs.get("jobs", [])
                        if j.get("conclusion") in ("failure", "timed_out")]
+        ran = [j for j in failed if not not_started_for_billing(slug, j)]
+        if failed and not ran:  # refused over billing: says nothing about the branch, red or green
+            _MAIN_CI[proj] = (time.time(), None)
+            return None
+        failed = ran
     except (RuntimeError, ValueError, KeyError) as e:
         log(f"main CI check {proj} failed: {e}")
         return None
@@ -870,6 +933,8 @@ def main_fix_due(state, proj):
     open autopilot PR already fixes it; else None."""
     red = state.get(proj, {}).get("main_red")
     if not red or time.time() - red["since"] < CFG.get("main_red_fix_hours", 2) * 3600:
+        return None
+    if main_ci(proj) is None:  # cannot tell whether it is still red: do not spend a run on it
         return None
     default = repo_info(proj)[2]
     if any(p["title"].lower().startswith(f"fix {default} ci") for p in open_prs(proj, include_parked=True)):
@@ -949,6 +1014,9 @@ def process_ci_waits(projects):
                     st.setdefault("ci_context", {})[key] = dict(sha=w["sha"], text=conflict_text(default, why))
                     save_state(state)
                     continue
+            if res == "fail" and rerun_refused(proj, key, w, failed):
+                changed = True
+                continue
             if res == "fail" and {c["name"] for c in failed} <= main_bad:
                 # main fails the same jobs: a review run would only fix main's breakage inside this PR.
                 # Keep waiting; once main is green the PR goes back to review to merge it in.

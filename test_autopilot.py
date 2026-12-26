@@ -1,5 +1,5 @@
 """python3 -m unittest test_autopilot   (no network, no model runs)"""
-import subprocess, sys, tempfile, time, types, unittest
+import json, subprocess, sys, tempfile, time, types, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -225,12 +225,96 @@ class Driver(DriverBase):
         st = self.gate(lambda p, n, b, s: ("new", None))
         self.assertEqual((self.merged, st["ci_wait"]["1"]["sha"]), ([], "new"))
 
+    def test_gate_reruns_refused_checks_even_when_main_is_red(self):
+        self.prs = [pr(1)]
+        self.waiting(1)
+        self.state["p"]["main_red"] = dict(since=time.time(), names=["ci"], jobs=[])
+        ap.save_state(self.state)
+        asked = []
+        with mock.patch.object(ap, "ci_status", lambda *a: ("fail", [dict(name="ci", url="")])), \
+             mock.patch.object(ap, "track_main_ci", lambda st, p: False), \
+             mock.patch.object(ap, "rerun_refused", lambda p, n, w, f: asked.append(n) or True):
+            ap.process_ci_waits(["p"])
+        self.assertEqual(asked, ["1"])
+        self.assertIn("1", ap.load_state()["p"]["ci_wait"])
+
     def test_gate_sends_code_conflict_to_review(self):
         self.prs = [pr(1)]
         self.waiting(1)
         st = self.gate(lambda p, n, b, s: (s, "conflicts in a.gd"))
         self.assertEqual((self.merged, st["ci_wait"]), ([], {}))
         self.assertIn("a.gd", st["ci_context"]["1"]["text"])
+
+
+class BillingBypass(unittest.TestCase):
+    BILLING = "The job was not started because recent account payments have failed or your spending limit needs to be increased."
+
+    def status(self, until, notes):
+        """ci_status of a PR with one failed check per entry of notes ({job id: failure annotations})."""
+        checks = [dict(__typename="CheckRun", name=j, status="COMPLETED", conclusion="FAILURE",
+                       detailsUrl=f"https://x/actions/runs/9/job/{j}") for j in notes]
+        def sh(cmd, **kw):
+            if cmd[1] == "pr":
+                return json.dumps(dict(headRefOid="s", state="OPEN", statusCheckRollup=checks))
+            return json.dumps(notes[cmd[2].split("/")[-2]])
+        with mock.patch.object(ap, "sh", sh), mock.patch.object(ap, "log", lambda m: None), \
+             mock.patch.object(ap, "repo_info", lambda p: (None, "o/p", "main")), \
+             mock.patch.dict(ap.CFG, ci_billing_bypass_until=until):
+            res, failed = ap.ci_status("p", 1, "s", 0)
+        return res, [c["name"] for c in failed]
+
+    def test_never_started_jobs_pass_until_the_date(self):
+        self.assertEqual(self.status("2999-01-01", {"1": [self.BILLING]}), ("pass", []))
+        self.assertEqual(self.status("2000-01-01", {"1": [self.BILLING]}), ("fail", ["1"]))
+        self.assertEqual(self.status(None, {"1": [self.BILLING]}), ("fail", ["1"]))
+
+    def test_real_failures_still_block(self):
+        self.assertEqual(self.status("2999-01-01", {"1": [self.BILLING], "2": ["Process completed with exit code 1."]}),
+                         ("fail", ["2"]))
+        self.assertEqual(self.status("2999-01-01", {"1": []}), ("fail", ["1"]))
+
+    def test_bad_date_is_off(self):
+        for bad in ("never", "2999/01/01", 2999):
+            self.assertEqual(self.status(bad, {"1": [self.BILLING]}), ("fail", ["1"]))
+
+    def main(self, notes):
+        """(main_ci, main_red afterwards) for a branch known red in job `old`, newest run failing per notes."""
+        def sh(cmd, **kw):
+            if cmd[1:3] == ["run", "list"]:
+                return json.dumps([dict(databaseId=9, workflowName="CI", conclusion="failure")])
+            if cmd[1:3] == ["run", "view"]:
+                return json.dumps(dict(jobs=[dict(name=j, conclusion="failure", url=f"https://x/actions/runs/9/job/{j}")
+                                             for j in notes]))
+            return json.dumps(notes[cmd[2].split("/")[-2]])
+        st = {"main_red": dict(since=0, names=["old"], jobs=[])}
+        with mock.patch.object(ap, "sh", sh), mock.patch.object(ap, "log", lambda m: None), \
+             mock.patch.object(ap, "repo_info", lambda p: (None, "o/p", "main")), \
+             mock.patch.dict(ap._MAIN_CI, clear=True):
+            ap.track_main_ci(st, "p")
+            return ap.main_ci("p"), st["main_red"]["names"], ap.main_fix_due({"p": st}, "p") if not ap.main_ci("p") else "due"
+
+    def test_refused_main_run_changes_nothing(self):
+        self.assertEqual(self.main({"1": [self.BILLING]}), (None, ["old"], None))
+
+    def test_real_main_failure_is_red(self):
+        failed, names, _ = self.main({"1": [self.BILLING], "2": ["exit code 1"]})
+        self.assertEqual(([j["name"] for j in failed], names), (["2"], ["2"]))
+
+    def test_refused_checks_are_rerun_hourly(self):
+        calls, notes = [], {"1": [self.BILLING], "2": ["exit code 1"]}
+        def sh(cmd, **kw):
+            return json.dumps(notes[cmd[2].split("/")[-2]])
+        def run(cmd, **kw):
+            calls.append(cmd[3])
+            return types.SimpleNamespace(returncode=0, stderr="")
+        bad = [dict(name=j, url=f"https://x/actions/runs/9/job/{j}") for j in notes]
+        with mock.patch.object(ap.subprocess, "run", run), mock.patch.object(ap, "sh", sh), mock.patch.object(ap, "log", lambda m: None), \
+             mock.patch.object(ap, "repo_info", lambda p: (None, "o/p", "main")):
+            w = dict(sha="s", since=0)
+            self.assertTrue(ap.rerun_refused("p", 1, w, bad[:1]))
+            self.assertTrue(ap.rerun_refused("p", 1, w, bad[:1]))
+            self.assertFalse(ap.rerun_refused("p", 1, w, bad))
+        self.assertEqual(calls, ["9"])
 
 
 class Turns(DriverBase):
