@@ -793,8 +793,9 @@ def rerun_refused(proj, num, wait, failed):
     if time.time() - wait.get("rerun", 0) >= 3600:
         wait["rerun"] = wait["since"] = time.time()
         for run in sorted({m.group(1) for c in failed if (m := re.search(r"/runs/(\d+)/", c.get("url") or ""))}):
-            sh(["gh", "run", "rerun", run, "-R", slug, "--failed"], check=False)
-        log(f"{proj} PR #{num}: CI was refused over billing; asked GitHub to run it again")
+            r = subprocess.run(["gh", "run", "rerun", run, "-R", slug, "--failed"], capture_output=True, text=True)
+            log(f"{proj} PR #{num}: CI run {run} was refused over billing; re-run "
+                + ("requested" if not r.returncode else f"failed: {r.stderr.strip()[:200]}"))
     return True
 
 
@@ -1013,6 +1014,9 @@ def process_ci_waits(projects):
                     st.setdefault("ci_context", {})[key] = dict(sha=w["sha"], text=conflict_text(default, why))
                     save_state(state)
                     continue
+            if res == "fail" and rerun_refused(proj, key, w, failed):
+                changed = True
+                continue
             if res == "fail" and {c["name"] for c in failed} <= main_bad:
                 # main fails the same jobs: a review run would only fix main's breakage inside this PR.
                 # Keep waiting; once main is green the PR goes back to review to merge it in.
@@ -1021,9 +1025,6 @@ def process_ci_waits(projects):
                     gate_row(proj, key, "WAITING", "main also red: " + ", ".join(w["main_red"]))
                     notify(f"{proj} PR #{key}: CI fails only where {default} also fails; waiting for {default}")
                     changed = True
-                continue
-            if res == "fail" and rerun_refused(proj, key, w, failed):
-                changed = True
                 continue
             if res == "gone":  # closed, merged by hand, or new commits: nothing to gate
                 log(f"ci gate {proj} #{key}: PR closed or head moved; dropping wait")

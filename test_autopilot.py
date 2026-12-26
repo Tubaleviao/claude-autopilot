@@ -225,6 +225,19 @@ class Driver(DriverBase):
         st = self.gate(lambda p, n, b, s: ("new", None))
         self.assertEqual((self.merged, st["ci_wait"]["1"]["sha"]), ([], "new"))
 
+    def test_gate_reruns_refused_checks_even_when_main_is_red(self):
+        self.prs = [pr(1)]
+        self.waiting(1)
+        self.state["p"]["main_red"] = dict(since=time.time(), names=["ci"], jobs=[])
+        ap.save_state(self.state)
+        asked = []
+        with mock.patch.object(ap, "ci_status", lambda *a: ("fail", [dict(name="ci", url="")])), \
+             mock.patch.object(ap, "track_main_ci", lambda st, p: False), \
+             mock.patch.object(ap, "rerun_refused", lambda p, n, w, f: asked.append(n) or True):
+            ap.process_ci_waits(["p"])
+        self.assertEqual(asked, ["1"])
+        self.assertIn("1", ap.load_state()["p"]["ci_wait"])
+
     def test_gate_sends_code_conflict_to_review(self):
         self.prs = [pr(1)]
         self.waiting(1)
@@ -290,11 +303,12 @@ class BillingBypass(unittest.TestCase):
     def test_refused_checks_are_rerun_hourly(self):
         calls, notes = [], {"1": [self.BILLING], "2": ["exit code 1"]}
         def sh(cmd, **kw):
-            if cmd[1:3] == ["run", "rerun"]:
-                return calls.append(cmd[3]) or ""
             return json.dumps(notes[cmd[2].split("/")[-2]])
+        def run(cmd, **kw):
+            calls.append(cmd[3])
+            return types.SimpleNamespace(returncode=0, stderr="")
         bad = [dict(name=j, url=f"https://x/actions/runs/9/job/{j}") for j in notes]
-        with mock.patch.object(ap, "sh", sh), mock.patch.object(ap, "log", lambda m: None), \
+        with mock.patch.object(ap.subprocess, "run", run), mock.patch.object(ap, "sh", sh), mock.patch.object(ap, "log", lambda m: None), \
              mock.patch.object(ap, "repo_info", lambda p: (None, "o/p", "main")):
             w = dict(sha="s", since=0)
             self.assertTrue(ap.rerun_refused("p", 1, w, bad[:1]))
