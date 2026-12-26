@@ -562,6 +562,14 @@ def overrides(proj, slug, default, mode):
                          "--title \"<step title>\" --by autopilot` (phase id like 247, A49, 11b; the driver may "
                          "already hold it for you, which is fine). If it prints TAKEN, treat that step as done "
                          "and pick the next one. Put `Phase <id>` in the PR title.")
+    if mode == "review" and billing_bypass():
+        rules.append(
+            "- GitHub Actions may refuse to start jobs over the account's billing or spending limit (annotation "
+            "\"The job was not started because ...\"). The owner accepted that until "
+            f"{CFG['ci_billing_bypass_until']}: a check that never started is NOT a finding, even when CI STATUS "
+            "lists it. Do not open or update issues about it and never finish BLOCKED for it. Checks that did run "
+            "and failed are findings as usual. Your local run may be the only test before the merge: run every "
+            "check of the workflow files that can run on this machine, and name those that could not in your answer.")
     dep = popt(proj, "depends_on")
     if dep:
         dslug = repo_info(dep)[1]
@@ -747,6 +755,29 @@ def conflict_text(default, why):
 CI_OK = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 
 
+def not_started_for_billing(slug, check):
+    """True when GitHub refused to start this Actions job over billing or the spending limit (its only
+    failure annotation says so): no code ran, so the red check says nothing about the commit."""
+    m = re.search(r"/job/(\d+)", check.get("url") or "")
+    if not m:
+        return False
+    out = sh(["gh", "api", f"repos/{slug}/check-runs/{m.group(1)}/annotations", "--jq",
+              '[.[] | select(.annotation_level == "failure") | .message]'], check=False)
+    try:
+        notes = json.loads(out)
+    except ValueError:
+        return False
+    return bool(notes) and all(n.startswith("The job was not started because") and
+                               ("payments" in n or "spending limit" in n) for n in notes)
+
+
+def billing_bypass():
+    """True until the local date in config `ci_billing_bypass_until` (YYYY-MM-DD, exclusive): checks that
+    never started over billing do not hold a reviewed PR. Checks that ran and failed still do."""
+    until = CFG.get("ci_billing_bypass_until")
+    return bool(until) and time.strftime("%Y-%m-%d") < until
+
+
 def ci_status(proj, num, sha, since):
     """('pass' | 'fail' | 'pending', failed check rows) for PR num's checks on head `sha`."""
     _, slug, _ = repo_info(proj)
@@ -774,6 +805,11 @@ def ci_status(proj, num, sha, since):
             pending = pending or not fork_ok
         elif c.get("conclusion") not in CI_OK:
             failed.append(dict(name=c.get("name"), url=c.get("detailsUrl"), conclusion=c.get("conclusion")))
+    if failed and billing_bypass():
+        ran = [c for c in failed if not not_started_for_billing(slug, c)]
+        if len(ran) < len(failed):
+            log(f"{proj} PR #{num}: {len(failed) - len(ran)} check(s) never started (GitHub billing); ignored")
+        failed = ran
     if failed:
         return "fail", failed
     if pending:
@@ -839,6 +875,8 @@ def main_ci(proj):
             jobs = json.loads(sh(["gh", "run", "view", str(r["databaseId"]), "-R", slug, "--json", "jobs"]))
             failed += [dict(name=j["name"], url=j.get("url")) for j in jobs.get("jobs", [])
                        if j.get("conclusion") in ("failure", "timed_out")]
+        # no code change can fix a job GitHub never started
+        failed = [j for j in failed if not not_started_for_billing(slug, j)]
     except (RuntimeError, ValueError, KeyError) as e:
         log(f"main CI check {proj} failed: {e}")
         return None

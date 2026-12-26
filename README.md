@@ -58,6 +58,7 @@ Reviews never wait for CI. On `CLEAN`, the driver checks the PR every tick with 
 - red → Haiku summarises the failed logs and the PR goes back to review; red only on jobs also failing on the default branch → wait
 - merge conflict → with `project_opts.<project>.auto_resolve`, `conflicts.py` settles the roadmap index, keyed CSV catalogs and generated files by rule and pushes, and CI judges the new head without a review run; any other conflict goes back to review
 - pending after `ci_timeout_minutes` (30) → back to review
+- jobs GitHub never started over billing → ignored until `ci_billing_bypass_until` (off by default)
 - default branch red for `main_red_fix_hours` (2) → next implement run fixes it first
 
 ## Resume

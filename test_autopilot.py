@@ -1,5 +1,5 @@
 """python3 -m unittest test_autopilot   (no network, no model runs)"""
-import subprocess, sys, tempfile, time, types, unittest
+import json, subprocess, sys, tempfile, time, types, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -231,6 +231,34 @@ class Driver(DriverBase):
         st = self.gate(lambda p, n, b, s: (s, "conflicts in a.gd"))
         self.assertEqual((self.merged, st["ci_wait"]), ([], {}))
         self.assertIn("a.gd", st["ci_context"]["1"]["text"])
+
+
+class BillingBypass(unittest.TestCase):
+    BILLING = "The job was not started because recent account payments have failed or your spending limit needs to be increased."
+
+    def status(self, until, notes):
+        """ci_status of a PR with one failed check per entry of notes ({job id: failure annotations})."""
+        checks = [dict(__typename="CheckRun", name=j, status="COMPLETED", conclusion="FAILURE",
+                       detailsUrl=f"https://x/actions/runs/9/job/{j}") for j in notes]
+        def sh(cmd, **kw):
+            if cmd[1] == "pr":
+                return json.dumps(dict(headRefOid="s", state="OPEN", statusCheckRollup=checks))
+            return json.dumps(notes[cmd[2].split("/")[-2]])
+        with mock.patch.object(ap, "sh", sh), mock.patch.object(ap, "log", lambda m: None), \
+             mock.patch.object(ap, "repo_info", lambda p: (None, "o/p", "main")), \
+             mock.patch.dict(ap.CFG, ci_billing_bypass_until=until):
+            res, failed = ap.ci_status("p", 1, "s", 0)
+        return res, [c["name"] for c in failed]
+
+    def test_never_started_jobs_pass_until_the_date(self):
+        self.assertEqual(self.status("2999-01-01", {"1": [self.BILLING]}), ("pass", []))
+        self.assertEqual(self.status("2000-01-01", {"1": [self.BILLING]}), ("fail", ["1"]))
+        self.assertEqual(self.status(None, {"1": [self.BILLING]}), ("fail", ["1"]))
+
+    def test_real_failures_still_block(self):
+        self.assertEqual(self.status("2999-01-01", {"1": [self.BILLING], "2": ["Process completed with exit code 1."]}),
+                         ("fail", ["2"]))
+        self.assertEqual(self.status("2999-01-01", {"1": []}), ("fail", ["1"]))
 
 
 class Turns(DriverBase):
