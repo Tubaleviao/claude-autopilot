@@ -15,7 +15,6 @@ Merging is the driver's job: a clean review ends CLEAN, the driver polls CI on t
 head commit (no model tokens) and merges, or sends the PR back to review with a
 Haiku summary of the failed CI logs.
 """
-import datetime
 import argparse, fcntl, functools, itertools, hashlib, json, os, re, shutil, statistics, subprocess, sys, time, urllib.error, urllib.request, uuid
 from datetime import datetime, timezone
 from pathlib import Path
