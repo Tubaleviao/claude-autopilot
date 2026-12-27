@@ -18,7 +18,7 @@ Copy `config.example.json` to `config.json` and edit. `u5` = % of the current 5h
 | Key | Default | Meaning |
 |---|---|---|
 | `roadmap` | `ROADMAP.md` | Roadmap path in the repo. |
-| `board` | – | Number of the owner's GitHub project that holds the order of phases (one issue labelled `phase` and titled `Phase <N>: <title>` each; `parked` and `deferred` ones are skipped). Replaces `roadmap`. When it cannot be read, nothing new starts in that project. Needs `gh auth refresh -s project`. |
+| `board` | – | Number of the owner's GitHub project that holds the order of phases (one issue labelled `phase` and titled `Phase <N>: <title>` each, where `<N>` is a number that may have a capital letter before it or a small one after it: `247`, `A49`, `11b`; `parked` and `deferred` ones are skipped). Replaces `roadmap`. When it cannot be read, nothing new starts in that project. Needs `gh auth refresh -s project`. |
 | `specs` | `docs/roadmap` | With `board`: the folder with one `phase-<N>.md` per open phase. |
 | `board_sync` | – | With `board`: a command, run in a worktree of the default branch, that opens the issues of merged specs that have none. |
 | `push_remote` | – | Work from a fork: push to this remote and open PRs against `origin`. |

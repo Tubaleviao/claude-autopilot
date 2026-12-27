@@ -268,7 +268,26 @@ class Board(DriverBase):
     def test_next_phase_is_the_top_ready_one_with_a_spec(self):
         rows = ap.next_phases("p", "main")  # 5 is parked, 7 has no spec
         self.assertEqual([(r["phase"], r["issue"], p) for r, p in rows],
-                         [(9, 90, "docs/roadmap/phase-9.md"), (3, 30, "docs/roadmap/phase-3.md")])
+                         [("9", 90, "docs/roadmap/phase-9.md"), ("3", 30, "docs/roadmap/phase-3.md")])
+
+    def test_phase_ids_with_letters(self):
+        self.nodes = [item("A71", 71), item("11b", 11), item("A9", 19), item(9, 90), item("AB1", 1), item("A", 2)]
+        self.spec("A71", "11b", "A9", "AB1", "A")
+        self.assertEqual([(r["phase"], p) for r, p in ap.next_phases("p", "main")],  # A9 and 9 stay apart
+                         [(i, f"docs/roadmap/phase-{i}.md") for i in ("A71", "11b", "A9", "9")])
+        self.assertIn("Phase A71: tA71 (docs/roadmap/phase-A71.md, issue #71)", ap.board_rule("p", "main", "implement"))
+
+    def test_sync_runs_only_when_a_spec_has_no_issue(self):
+        ap.CFG["project_opts"]["p"]["board_sync"] = ["sync"]
+        ran = []
+        with mock.patch.object(ap.compat, "run", lambda cmd, **k: ran.append(cmd) or types.SimpleNamespace(returncode=0)), \
+                mock.patch.object(ap, "ensure_worktree", lambda *a: self.repo), \
+                mock.patch.object(ap, "sh", lambda *a, **k: ""), mock.patch.object(ap, "log", lambda m: None):
+            ap.sync_board("p", "main")
+            self.assertEqual(ran, [])
+            self.spec("A71", 11)
+            ap.sync_board("p", "main")
+        self.assertEqual(ran, [["sync"]])
 
     def test_only_the_owners_open_phase_issues_count(self):
         bad = [item(1, 1, author="stranger"), item(1, 2, labels=()), item(1, 3, state="CLOSED"),

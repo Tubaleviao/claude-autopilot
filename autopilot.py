@@ -379,6 +379,7 @@ class BoardError(Exception):
 
 
 _BOARD = {}  # proj -> (read at, rows)
+PHASE_ID = r"[A-Z]?\d+[a-z]?"  # 247, A49, 11b: always kept as text
 BOARD_Q = """query($o: String!, $n: Int!, $after: String) { user(login: $o) { projectV2(number: $n) {
   items(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { isArchived
     fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
@@ -393,12 +394,12 @@ def parse_board(nodes, slug, me):
     for n in nodes:
         c = n.get("content") or {}
         labels = {l["name"] for l in (c.get("labels") or {}).get("nodes", [])}
-        m = re.match(r"Phase (\d+): (.+)", c.get("title") or "")
+        m = re.match(rf"Phase ({PHASE_ID}): (.+)", c.get("title") or "")
         if n.get("isArchived") or not m or "phase" not in labels or c.get("state") != "OPEN" \
                 or (c.get("author") or {}).get("login") != me or c["repository"]["nameWithOwner"] != slug:
             continue
         status = (n.get("fieldValueByName") or {}).get("name")
-        rows.append(dict(phase=int(m[1]), issue=c["number"], title=m[2],
+        rows.append(dict(phase=m[1], issue=c["number"], title=m[2],
                          ready=status != "Done" and not labels & {"parked", "deferred"}))
     return rows
 
@@ -449,7 +450,7 @@ def spec_files(proj, default):
     """{phase: path} of the spec files on the default branch."""
     out = subprocess.run(["git", "ls-tree", "--name-only", f"origin/{default}", specs_dir(proj) + "/"],
                          cwd=PROJECTS_DIR / proj, capture_output=True, text=True).stdout
-    return {int(m[1]): p for p in out.splitlines() if (m := re.search(r"/phase-(\d+)\.md$", p))}
+    return {m[1]: p for p in out.splitlines() if (m := re.search(rf"/phase-({PHASE_ID})\.md$", p))}
 
 
 def next_phases(proj, default):
@@ -652,7 +653,8 @@ def board_rule(proj, default, mode):
                  + "\n".join(f"  {i}. Phase {r['phase']}: {r['title']} ({path}, issue #{r['issue']})"
                              for i, (r, path) in enumerate(rows, 1)))
     elif mode == "roadmap":
-        text += (" Add each new step as a spec file of its own with the next free phase number. Do not open its issue: the "
+        text += (" Add each new step as a spec file of its own with the next free phase number, in the "
+                 "style of the existing ones (after A71 comes A72). Do not open its issue: the "
                  "driver does once the PR is merged. Phases labelled parked or deferred stay as they are.")
     return text
 
