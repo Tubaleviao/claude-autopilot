@@ -11,6 +11,8 @@ catalogs): their conflicts are settled row by row.
 import csv, re, subprocess, tempfile
 from pathlib import Path
 
+import compat
+
 ROW = re.compile(r"^\|\s*\d+\s*\|\s*([^|\s]+)\s*\|(.*)\|\s*$")
 DONE = re.compile(r"^(Phases )(.+?)( are done\b.*)$")
 
@@ -68,7 +70,7 @@ def merge_roadmap(base, branch, main):
     with tempfile.TemporaryDirectory() as td:
         names = [Path(td) / n for n in ("branch", "base", "main")]
         for p, t in zip(names, (texts[1], texts[0], texts[2])):
-            p.write_text(t)
+            p.write_bytes(t.encode())  # not write_text: it writes CRLF on Windows
         r = subprocess.run(["git", "merge-file", "-p", *map(str, names)], capture_output=True, text=True)
     if r.returncode:
         raise Refused("roadmap also conflicts outside the index")
@@ -156,15 +158,15 @@ def resolve(repo, wt, default, branch, sha, roadmap, opts, push=True):
         for p in bad:
             if p == roadmap:
                 sides = [git(wt, "show", f":{n}:{p}").stdout for n in (1, 2, 3)]
-                (Path(wt) / p).write_text(merge_roadmap(*sides))
+                (Path(wt) / p).write_bytes(merge_roadmap(*sides).encode())
             elif p in keyed:
                 sides = [git(wt, "show", f":{n}:{p}", ok=(0, 128)).stdout for n in (1, 2, 3)]
-                (Path(wt) / p).write_text(merge_keyed(*sides))
+                (Path(wt) / p).write_bytes(merge_keyed(*sides).encode())
             else:
                 git(wt, "checkout", "--theirs", "--", p)
             git(wt, "add", "--", p)
         for cmd in opts.get("commands", []):
-            r = subprocess.run(cmd, cwd=wt, capture_output=True, text=True, timeout=600)
+            r = compat.run(cmd, cwd=wt, capture_output=True, text=True, timeout=600)
             if r.returncode:
                 raise Refused(f"`{' '.join(cmd)}` failed: {(r.stderr or r.stdout).strip()[-300:]}")
         touched = (git(wt, "diff", "--name-only").stdout

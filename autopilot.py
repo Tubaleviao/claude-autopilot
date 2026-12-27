@@ -15,11 +15,14 @@ Merging is the driver's job: a clean review ends CLEAN, the driver polls CI on t
 head commit (no model tokens) and merges, or sends the PR back to review with a
 Haiku summary of the failed CI logs.
 """
-import argparse, fcntl, functools, itertools, hashlib, json, os, re, shutil, statistics, subprocess, sys, time, urllib.error, urllib.request, uuid
+import argparse, functools, itertools, hashlib, json, os, re, shutil, statistics, subprocess, sys, time, urllib.error, urllib.request, uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-import conflicts
+import compat, conflicts
+
+if __name__ == "__main__":
+    compat.ensure_utf8()
 
 HOME = Path.home()
 AP = Path(__file__).resolve().parent
@@ -29,7 +32,7 @@ def _selfreview_running():
     """True while lane 1's self-review holds its lock: it may be editing this file and config.json."""
     try:
         with open(AP / "locks" / "_autopilot.lock", "w") as f:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            compat.lock(f, block=False)
         return False
     except BlockingIOError:
         return True
@@ -64,7 +67,7 @@ except ImportError:
 
 def code_sig():
     """mtimes of the files loaded once at startup; prompts/ are re-read every run."""
-    return tuple((AP / f).stat().st_mtime for f in ("autopilot.py", "conflicts.py", "config.json"))
+    return tuple((AP / f).stat().st_mtime for f in ("autopilot.py", "compat.py", "conflicts.py", "config.json"))
 
 
 START_SIG = code_sig()
@@ -103,7 +106,7 @@ def _lockfile(name):
 def book_acquire():
     if _BOOK[0] is None:
         f = _lockfile("book")
-        fcntl.flock(f, fcntl.LOCK_EX)
+        compat.lock(f)
         _BOOK[0] = f
 
 
@@ -117,7 +120,7 @@ def take_project(proj):
     """Lock proj for this lane's run; False when another lane is running it."""
     f = _lockfile(proj)
     try:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        compat.lock(f, block=False)
     except BlockingIOError:
         f.close()
         return False
@@ -148,8 +151,8 @@ CRED_F = HOME / ".claude" / ".credentials.json"
 def refresh_token():
     """A tiny claude call makes Claude Code refresh the OAuth token in .credentials.json."""
     log("OAuth token expired/expiring: refreshing via a tiny claude call")
-    subprocess.run(["claude", "-p", "Reply OK", "--model", "haiku", "--output-format", "json"],
-                   stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+    compat.run(["claude", "-p", "Reply OK", "--model", "haiku", "--output-format", "json"],
+               stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
 
 
 def read_cred():
@@ -215,7 +218,7 @@ def fetch_usage_retry(fresh=False):
         cache.parent.mkdir(exist_ok=True)
         tmp = cache.with_name(f"usage.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(dict(at=time.time(), u=u)))
-        os.replace(tmp, cache)
+        compat.replace(tmp, cache)
     except OSError:
         pass
     return u
@@ -339,7 +342,7 @@ def load_state():
 def save_state(s):
     tmp = STATE_F.with_name(STATE_F.name + f".{os.getpid()}.tmp")  # atomic: lanes read it unlocked
     tmp.write_text(json.dumps(s, indent=2))
-    os.replace(tmp, STATE_F)
+    compat.replace(tmp, STATE_F)
 
 
 def sh(cmd, cwd=None, check=True):
@@ -667,16 +670,16 @@ HELPERS_F = AP / "helpers.jsonl"
 
 
 def helper(task, prompt, data="", timeout=180):
-    """One-shot, tool-less call on the cheap helper model; `data` goes in on stdin.
+    """One-shot, tool-less call on the cheap helper model; prompt and `data` go in on stdin.
 
     Returns the answer text, or None on any failure (callers fall back to plain Python).
     """
     model = CFG.get("helper_model", "haiku")
     t0, text, cost = time.time(), None, None
     try:
-        r = subprocess.run(["claude", "-p", prompt, "--model", model, "--output-format", "json",
-                            "--tools", "", "--no-session-persistence"],
-                           input=data, capture_output=True, text=True, timeout=timeout, cwd=AP)
+        r = compat.run(["claude", "-p", "--model", model, "--output-format", "json",
+                        "--tools", "", "--no-session-persistence"],
+                       input=f"{prompt}\n\n{data}", capture_output=True, encoding="utf-8", timeout=timeout, cwd=AP)
         d = json.loads(r.stdout)
         cost = d.get("total_cost_usd")
         if not d.get("is_error"):
@@ -1169,10 +1172,10 @@ def run_claude(proj, mode, minutes, extra, resume=None):
     t0 = time.time()
     with logf.open("w") as f, logf.with_suffix(".err").open("w") as e:
         try:
-            r = subprocess.run(
-                ["claude", "-p", prompt, "--model", model, "--dangerously-skip-permissions",
+            r = compat.run(  # prompt on stdin: a Windows command line holds at most 32k characters
+                ["claude", "-p", "--model", model, "--dangerously-skip-permissions",
                  "--output-format", "json", *sess],
-                cwd=wt, stdin=subprocess.DEVNULL, stdout=f, stderr=e, timeout=minutes * 60,
+                cwd=wt, input=prompt, encoding="utf-8", stdout=f, stderr=e, timeout=minutes * 60,
                 env={**os.environ, "CLAIM_OWNER": claim_owner(proj)})
             rc = r.returncode
         except subprocess.TimeoutExpired:
@@ -1251,7 +1254,7 @@ def prepare_selfreview():
         shutil.copy(AP / f, bk / f)
     shutil.copytree(AP / "prompts", bk / "prompts")
     stats = rep / f"stats-{day}.json"
-    sh(["python3", str(AP / "analyze.py"), "--days", "14", "--out", str(stats)])
+    sh([sys.executable, str(AP / "analyze.py"), "--days", "14", "--out", str(stats)])
     return dict(stats_file=str(stats), report_file=str(rep / f"{day}-selfreview.md"), backup=str(bk))
 
 
@@ -1776,7 +1779,7 @@ def tick(args):
             f"{'GO' if go else 'skip'} [{mode}] {reason}")
         if not go or args.dry_run:
             return
-        if not sh(["which", "gh"], check=False):
+        if not shutil.which("gh"):
             log("gh not installed; abort")
             return
         ok = pick_and_run(minutes, args, u)

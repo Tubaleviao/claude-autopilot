@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest import mock
 
 import autopilot as ap
+import compat
 import conflicts
 
 
@@ -93,7 +94,7 @@ class Resolve(unittest.TestCase):
 
     def go(self, sha):
         return conflicts.resolve(self.repo, self.t / "wt", "main", "pr", sha, "R.md",
-                                 {"generated": ["gen"], "commands": [["sh", "-c", "echo regenerated > gen"]]})
+                                 {"generated": ["gen"], "commands": [[sys.executable, "-c", "open('gen', 'w').write('regenerated\\n')"]]})
 
     def test_settles_and_pushes(self):
         sha = self.fork({"R.md": road(["1", "3"], ["2", "4"]), "gen": "pr\n"},
@@ -366,10 +367,9 @@ class Lanes(Turns):
     """A project locked by another lane (another process) is skipped everywhere."""
 
     def other_lane_runs(self, proj):
-        import fcntl
         (ap.AP / "locks").mkdir(exist_ok=True)
         f = open(ap.AP / "locks" / f"{proj}.lock", "w")  # a separate open file = a separate lock holder
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        compat.lock(f, block=False)
         self.addCleanup(f.close)
 
     def test_busy_project_skipped(self):
@@ -404,6 +404,43 @@ class Lanes(Turns):
         ap.book_acquire()  # no deadlock: held already
         ap.book_release()
         ap.book_release()
+
+
+class Compat(unittest.TestCase):
+    def test_timeout_ends_the_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            pid = Path(td) / "pid"
+            child = "import time; time.sleep(60)"
+            parent = ("import subprocess, sys, pathlib; p = subprocess.Popen([sys.executable, '-c', sys.argv[2]]); "
+                      "pathlib.Path(sys.argv[1]).write_text(str(p.pid)); p.wait()")
+            t0 = time.time()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                compat.run([sys.executable, "-c", parent, str(pid), child], timeout=5, stdin=subprocess.DEVNULL)
+            self.assertLess(time.time() - t0, 30)
+            if compat.WINDOWS:  # the grandchild is gone too
+                out = subprocess.run(["tasklist", "/NH", "/FI", f"PID eq {pid.read_text()}"], capture_output=True).stdout
+                self.assertNotIn(pid.read_bytes(), out)
+            else:
+                import os
+                os.kill(int(pid.read_text()), 9)
+
+    def test_input_and_output(self):
+        r = compat.run([sys.executable, "-X", "utf8", "-c", "import sys; print(sys.stdin.read())"], timeout=60,
+                       input="a \u2014 b", capture_output=True, encoding="utf-8")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "a \u2014 b"))
+
+    def test_blocking_lock_waits(self):
+        with tempfile.TemporaryDirectory() as td:
+            a, b = open(Path(td) / "l", "w"), open(Path(td) / "l", "w")
+            compat.lock(a)
+            with self.assertRaises(BlockingIOError):
+                compat.lock(b, block=False)
+            import threading
+            threading.Timer(0.5, a.close).start()
+            t0 = time.time()
+            compat.lock(b)
+            self.assertGreater(time.time() - t0, 0.3)
+            b.close()
 
 
 class LaneGate(unittest.TestCase):

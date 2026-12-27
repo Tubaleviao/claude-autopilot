@@ -10,6 +10,11 @@ first run, u7 growing by k per 1% of u5. Writes docs/weekly-schedule.svg.
 import argparse
 from pathlib import Path
 
+import compat
+
+if __name__ == "__main__":
+    compat.ensure_utf8()
+
 import autopilot as a
 
 WEEK = 168 * 60

@@ -1,8 +1,8 @@
 # claude-autopilot
 
-Cron job that spends leftover Claude Code budget on roadmap work: each tick reads usage, decides whether to run, picks a project and runs `claude -p` in a git worktree.
+Cron job (Linux, macOS) or scheduled task (Windows) that spends leftover Claude Code budget on roadmap work: each tick reads usage, decides whether to run, picks a project and runs `claude -p` in a git worktree.
 
-- `autopilot.py` – the tick · `analyze.py` – stats · `schedule_chart.py` – redraws the chart below · `prompts/` – run prompts
+- `autopilot.py` – the tick · `analyze.py` – stats · `schedule_chart.py` – redraws the chart below · `prompts/` – run prompts · `compat.py` – OS differences · `windows_task.py` – Windows scheduling
 - `config.example.json` → copy to `config.json` (gitignored) and edit. Also local: `reports/`, `logs/`, `worktrees/`, `state.json`, `*.jsonl`, `PAUSE`
 
 ## Setup
@@ -10,12 +10,22 @@ Needs Python 3.9+, `gh` logged in, and Claude Code logged in with a Pro/Max subs
 
 1. `cp config.example.json config.json`, then set `projects` to your project **folder names** under `projects_dir` and fix or delete the `project_opts` example. Every key is explained in [docs/config.md](docs/config.md). Each project needs a GitHub `origin` and a `ROADMAP.md`.
 2. `mkdir -p logs && python3 autopilot.py --dry-run` should print a decision.
-3. Add to `crontab -e` (PATH must reach `claude` and `gh`):
+3. On Linux and macOS, add to `crontab -e` (PATH must reach `claude` and `gh`):
 
        */10 * * * * PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin HOME=$HOME flock -n /path/to/claude-autopilot/lock python3 /path/to/claude-autopilot/autopilot.py >> /path/to/claude-autopilot/logs/tick.log 2>&1
 
 For a second lane add the same line with `lock2` and `--lane 2`, and set `"lanes": 2`.
 
+### Windows
+Runs natively, without WSL. Also needs [Git for Windows](https://git-scm.com/download/win); `gh` installs with `winget install GitHub.cli`, then `gh auth login`. In PowerShell, from this folder:
+
+    copy config.example.json config.json    # then edit it
+    python autopilot.py --dry-run           # should print a decision
+    python windows_task.py install          # instead of cron: a task every 10 minutes, no admin rights needed
+
+`python windows_task.py uninstall` removes it. For a second lane also run `install --lane 2` and set `"lanes": 2`. The task runs hidden, only while you are logged on, and writes to `logs/tick.log`. Pause with `New-Item PAUSE`.
+
+### Controls
 `touch PAUSE` disables it; `--force --project X --mode implement` runs now; `--unblock X` releases a BLOCKED park.
 
 ## Claude usage limits

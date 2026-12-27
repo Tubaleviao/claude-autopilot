@@ -8,6 +8,8 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 
+import compat
+
 AP = Path(__file__).resolve().parent
 MARKERS = {"PR_OPENED", "NO_PENDING_STEPS", "INCOMPLETE", "BLOCKED", "MERGED", "FIXED", "NO_NEW_ITEMS", "REVIEW_DONE"}
 
@@ -190,6 +192,7 @@ def summarize(days=7):
 
 
 if __name__ == "__main__":
+    compat.ensure_utf8()
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=7)
     ap.add_argument("--out")
