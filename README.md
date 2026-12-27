@@ -60,13 +60,13 @@ Rules:
 - **Order**: PRs are reviewed oldest first. One stacked on another open PR waits for its base, then is moved to the default branch.
 - **Step claims** (no duplicate work with manual sessions): every Claude session on the machine shares claims in `~/.claude/claims/` via `~/.claude/bin/claim` (enforced by a global hook). Steps claimed by other sessions count as done in the pre-check and the implement prompt. The driver claims the pre-check's step as `autopilot:<project>` before launching, keeps it while a run will resume (`claim_resume_hours`, 168) and releases it when the run ends. Without the claim module, this is skipped.
 - **Starved roadmaps**: a project with no pending step and no roadmap run for `starved_roadmap_days` (3) gets one ahead of others.
-- **Per-project options** (`project_opts`): `roadmap` path; `push_remote` (work from a fork, cross-repo PRs, no upstream issues); `merge: false` (stop at `READY`); `author_roadmap: false`; `depends_on` + `context` (this repo's work needs another project first: files `autopilot-dependency` issues there and waits on them).
+- **Per-project options** (`project_opts`): `roadmap` path, or `board` (phase order on a GitHub project, one spec file per phase); `push_remote` (work from a fork, cross-repo PRs, no upstream issues); `merge: false` (stop at `READY`); `author_roadmap: false`; `depends_on` + `context` (this repo's work needs another project first: files `autopilot-dependency` issues there and waits on them).
 
 ## CI gate
 Reviews never wait for CI. On `CLEAN`, the driver checks the PR every tick with `gh` (no tokens):
 - green (or no checks after `ci_settle_minutes`) → squash-merge (`merge: false` → `READY`)
 - red → Haiku summarises the failed logs and the PR goes back to review; red only on jobs also failing on the default branch → wait
-- merge conflict → with `project_opts.<project>.auto_resolve`, `conflicts.py` settles the roadmap index, keyed CSV catalogs and generated files by rule and pushes, and CI judges the new head without a review run; any other conflict goes back to review
+- merge conflict → with `project_opts.<project>.auto_resolve`, `conflicts.py` settles keyed CSV catalogs and generated files by rule and pushes, and CI judges the new head without a review run; any other conflict goes back to review
 - pending after `ci_timeout_minutes` (30) → back to review
 - jobs GitHub never started over billing → ignored until `ci_billing_bypass_until` (off by default), otherwise re-run hourly while the PR waits
 - default branch red for `main_red_fix_hours` (2) → next implement run fixes it first

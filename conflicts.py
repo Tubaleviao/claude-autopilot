@@ -1,21 +1,16 @@
 """Settle the mechanical merge conflicts of an autopilot PR without a model run.
 
-Every phase PR edits the same two places of the roadmap (the "Phases ... are done" line and the
-priority table) and the same generated files, so each merge used to put every other open PR in
+Every phase PR edits the same generated files, so each merge used to put every other open PR in
 conflict. resolve() merges the default branch into the PR branch, settles those by rule,
 regenerates the generated files and pushes. Anything else is refused, for a review run to handle.
 Configured per project: project_opts.<proj>.auto_resolve = {"generated": [...], "keyed": [...],
 "commands": [[...]]}. "keyed" lists CSV files with one row per key in the first column (translation
 catalogs): their conflicts are settled row by row.
 """
-import csv, re, subprocess, tempfile
+import csv, subprocess
 from pathlib import Path
 
 import compat
-
-ROW = re.compile(r"^\|\s*\d+\s*\|\s*([^|\s]+)\s*\|(.*)\|\s*$")
-DONE = re.compile(r"^(Phases )(.+?)( are done\b.*)$")
-
 
 class Refused(Exception):
     """This conflict needs a person or a review run."""
@@ -26,55 +21,6 @@ def git(cwd, *args, ok=(0,), timeout=600):
     if r.returncode not in ok:
         raise Refused(f"git {' '.join(args[:3])}: {(r.stderr or r.stdout).strip()[-300:]}")
     return r
-
-
-def _split(text):
-    """(lines, index of the done line, (start, end) of the priority table's rows)."""
-    lines = text.splitlines()
-    done = [i for i, l in enumerate(lines) if DONE.match(l)]
-    rows = [i for i, l in enumerate(lines) if ROW.match(l)]
-    if len(done) != 1 or not rows or rows != list(range(rows[0], rows[-1] + 1)):
-        raise Refused("roadmap index is not one done line and one priority table")
-    return lines, done[0], (rows[0], rows[-1] + 1)
-
-
-def _apply(base, branch, main, what):
-    """main's list with the branch's additions and removals (against base) applied to it."""
-    if len(set(base)) != len(base) or len(set(branch)) != len(branch) or len(set(main)) != len(main):
-        raise Refused(f"duplicate entry in the {what}")
-    out = [x for x in main if x in branch or x not in base]
-    return out + [x for x in branch if x not in base and x not in main]
-
-
-def merge_roadmap(base, branch, main):
-    """Three-way merge of the roadmap: index lines by rule, the rest by `git merge-file`."""
-    parts = [_split(t) for t in (base, branch, main)]
-    done = [DONE.match(l[d]) for l, d, _ in parts]
-    phases = _apply(*[[x.strip() for x in m[2].split(",")] for m in done], "done line")
-    done_line = done[2][1] + ", ".join(phases) + done[2][3]
-    tables = []
-    for lines, _, (a, b) in parts:
-        rows = [ROW.match(l) for l in lines[a:b]]
-        tables.append([(m[1], m[2].strip()) for m in rows])
-    b_rows, p_rows, m_rows = tables
-    if [r for r in p_rows if r not in b_rows] or [r for r in b_rows if r in p_rows] != p_rows:
-        raise Refused("the branch adds, edits or reorders priority rows")
-    gone = {r[0] for r in b_rows} - {r[0] for r in p_rows}
-    keep = [r for r in m_rows if r[0] not in gone]
-    table = [f"| {i} | {n} | {t} |" for i, (n, t) in enumerate(keep, 1)]
-    texts = []
-    for lines, d, (a, b) in parts:  # the same settled index in all three: only other edits can conflict
-        new = lines[:a] + table + lines[b:]
-        new[d if d < a else d + len(table) - (b - a)] = done_line
-        texts.append("\n".join(new) + "\n")
-    with tempfile.TemporaryDirectory() as td:
-        names = [Path(td) / n for n in ("branch", "base", "main")]
-        for p, t in zip(names, (texts[1], texts[0], texts[2])):
-            p.write_bytes(t.encode())  # not write_text: it writes CRLF on Windows
-        r = subprocess.run(["git", "merge-file", "-p", *map(str, names)], capture_output=True, text=True)
-    if r.returncode:
-        raise Refused("roadmap also conflicts outside the index")
-    return r.stdout
 
 
 def _records(text):
@@ -133,7 +79,7 @@ def conflicts(repo, default, branch):
     return git(repo, "merge-tree", "--write-tree", f"origin/{default}", f"origin/{branch}", ok=(0, 1)).returncode == 1
 
 
-def resolve(repo, wt, default, branch, sha, roadmap, opts, push=True):
+def resolve(repo, wt, default, branch, sha, opts, push=True):
     """Merge origin/<default> into the PR branch and push; return the new head sha or raise Refused."""
     generated = opts.get("generated", [])
     keyed = opts.get("keyed", [])
@@ -152,14 +98,11 @@ def resolve(repo, wt, default, branch, sha, roadmap, opts, push=True):
     try:
         git(wt, "merge", "--no-commit", "--no-ff", f"origin/{default}", ok=(0, 1))
         bad = git(wt, "diff", "--name-only", "--diff-filter=U").stdout.split("\n")[:-1]
-        other = [p for p in bad if p != roadmap and p not in keyed and not is_generated(p)]
+        other = [p for p in bad if p not in keyed and not is_generated(p)]
         if other:
             raise Refused("conflicts in " + ", ".join(other[:8]))
         for p in bad:
-            if p == roadmap:
-                sides = [git(wt, "show", f":{n}:{p}").stdout for n in (1, 2, 3)]
-                (Path(wt) / p).write_bytes(merge_roadmap(*sides).encode())
-            elif p in keyed:
+            if p in keyed:
                 sides = [git(wt, "show", f":{n}:{p}", ok=(0, 128)).stdout for n in (1, 2, 3)]
                 (Path(wt) / p).write_bytes(merge_keyed(*sides).encode())
             else:
@@ -175,7 +118,7 @@ def resolve(repo, wt, default, branch, sha, roadmap, opts, push=True):
         if stray:
             raise Refused("regenerating changed " + ", ".join(stray[:8]))
         git(wt, "add", "-A")
-        git(wt, "commit", "-q", "-m", f"Merge {default} into {branch}\n\nRoadmap index, keyed catalogs and generated files "
+        git(wt, "commit", "-q", "-m", f"Merge {default} into {branch}\n\nKeyed catalogs and generated files "
             "settled by the autopilot driver.")
         new = git(wt, "rev-parse", "HEAD").stdout.strip()
         if push:  # never forced: a branch that moved meanwhile refuses the push
