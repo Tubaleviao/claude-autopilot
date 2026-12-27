@@ -18,10 +18,13 @@ Copy `config.example.json` to `config.json` and edit. `u5` = % of the current 5h
 | Key | Default | Meaning |
 |---|---|---|
 | `roadmap` | `ROADMAP.md` | Roadmap path in the repo. |
+| `board` | – | Number of the owner's GitHub project that holds the order of phases (one issue labelled `phase` and titled `Phase <N>: <title>` each; `parked` and `deferred` ones are skipped). Replaces `roadmap`. When it cannot be read, nothing new starts in that project. Needs `gh auth refresh -s project`. |
+| `specs` | `docs/roadmap` | With `board`: the folder with one `phase-<N>.md` per open phase. |
+| `board_sync` | – | With `board`: a command, run in a worktree of the default branch, that opens the issues of merged specs that have none. |
 | `push_remote` | – | Work from a fork: push to this remote and open PRs against `origin`. |
 | `merge` | `true` | `false`: never merge; a clean PR is left `READY` for you. |
 | `author_roadmap` | `true` | `false`: never write new roadmap steps. |
-| `auto_resolve` | – | Settle mechanical merge conflicts without a review run: `generated` (paths, a trailing `/` means a folder), `keyed` (CSV files with one row per key in the first column, such as translation catalogs: merged row by row, refused when both sides change the same row) and `commands` (run after the merge to regenerate and validate). Roadmap index conflicts are settled by rule. |
+| `auto_resolve` | – | Settle mechanical merge conflicts without a review run: `generated` (paths, a trailing `/` means a folder), `keyed` (CSV files with one row per key in the first column, such as translation catalogs: merged row by row, refused when both sides change the same row) and `commands` (run after the merge to regenerate and validate). |
 | `depends_on` | – | Another configured project whose work this one needs; autopilot files issues there instead of blocking. |
 | `context` | – | Text about that dependency, added to the prompts. |
 

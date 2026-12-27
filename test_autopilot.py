@@ -8,34 +8,6 @@ import compat
 import conflicts
 
 
-def road(done, rows, body="spec\n"):
-    table = "".join(f"| {i} | {n} | t{n} |\n" for i, n in enumerate(rows, 1))
-    return f"# R\n\nPhases {', '.join(done)} are done (x).\n\n| P | Phase | T |\n|---|---|---|\n{table}\n{body}"
-
-
-class Roadmap(unittest.TestCase):
-    base = road(["1", "2"], ["3", "4", "5", "6"])
-
-    def test_both_sides_finish_a_phase(self):
-        out = conflicts.merge_roadmap(self.base, road(["1", "2", "4"], ["3", "5", "6"]),
-                                      road(["1", "2", "3"], ["4", "5", "6"]))
-        self.assertEqual(out, road(["1", "2", "3", "4"], ["5", "6"]))
-
-    def test_other_edits_survive(self):
-        out = conflicts.merge_roadmap(self.base, road(["1", "2", "4"], ["3", "5", "6"], "spec\n\nDone 4\n"),
-                                      road(["1", "2", "3"], ["4", "5", "6"]))
-        self.assertIn("Done 4", out)
-
-    def test_refusals(self):
-        main = road(["1", "2", "3"], ["4", "5", "6"], "theirs\n")
-        for branch in (road(["1", "2"], ["3", "4", "5", "6", "7"]),          # adds a row
-                       road(["1", "2"], ["4", "3", "5", "6"]),               # reorders
-                       road(["1", "2", "4"], ["3", "5", "6"], "mine\n"),     # conflicts elsewhere
-                       "no index\n"):
-            with self.assertRaises(conflicts.Refused):
-                conflicts.merge_roadmap(self.base, branch, main)
-
-
 H = "keys,en,pt_BR\n"
 
 
@@ -72,7 +44,7 @@ class Resolve(unittest.TestCase):
         for k, v in (("user.email", "t@example.com"), ("user.name", "t")):
             self.g("config", k, v)
         self.g("checkout", "-q", "-b", "main")
-        self.commit("main", {"R.md": road(["1"], ["2", "3", "4"]), "gen": "0\n", "code": "0\n"})
+        self.commit("main", {"gen": "0\n", "code": "0\n"})
 
     def g(self, *a, cwd=None):
         return subprocess.run(["git", *a], cwd=cwd or self.repo, check=True, capture_output=True, text=True).stdout.strip()
@@ -93,16 +65,14 @@ class Resolve(unittest.TestCase):
         return sha
 
     def go(self, sha):
-        return conflicts.resolve(self.repo, self.t / "wt", "main", "pr", sha, "R.md",
+        return conflicts.resolve(self.repo, self.t / "wt", "main", "pr", sha,
                                  {"generated": ["gen"], "commands": [[sys.executable, "-c", "open('gen', 'w').write('regenerated\\n')"]]})
 
     def test_settles_and_pushes(self):
-        sha = self.fork({"R.md": road(["1", "3"], ["2", "4"]), "gen": "pr\n"},
-                        {"R.md": road(["1", "2"], ["3", "4"]), "gen": "main\n"})
+        sha = self.fork({"gen": "pr\n"}, {"gen": "main\n"})
         self.assertTrue(conflicts.conflicts(self.repo, "main", "pr"))
         new = self.go(sha)
         self.assertEqual(self.g("ls-remote", "origin", "refs/heads/pr").split()[0], new)
-        self.assertEqual(self.g("show", f"{new}:R.md") + "\n", road(["1", "2", "3"], ["4"]))
         self.assertEqual(self.g("show", f"{new}:gen"), "regenerated")
         self.assertFalse(conflicts.conflicts(self.repo, "main", "pr"))
 
@@ -115,7 +85,7 @@ class Resolve(unittest.TestCase):
 
     def test_keyed_settled(self):
         sha = self.fork({"ui.csv": H + "a,A,A\nb,B,B\n"}, {"ui.csv": H + "a,A,A\nc,C,C\n"})
-        new = conflicts.resolve(self.repo, self.t / "wt", "main", "pr", sha, "R.md", {"keyed": ["ui.csv"]})
+        new = conflicts.resolve(self.repo, self.t / "wt", "main", "pr", sha, {"keyed": ["ui.csv"]})
         self.assertEqual(self.g("show", f"{new}:ui.csv") + "\n", H + "a,A,A\nb,B,B\nc,C,C\n")
 
     def test_moved_head_refused(self):
@@ -245,6 +215,103 @@ class Driver(DriverBase):
         st = self.gate(lambda p, n, b, s: (s, "conflicts in a.gd"))
         self.assertEqual((self.merged, st["ci_wait"]), ([], {}))
         self.assertIn("a.gd", st["ci_context"]["1"]["text"])
+
+
+def item(n, issue, status="Todo", labels=("phase",), author="me", state="OPEN", slug="o/p", title=None):
+    return dict(isArchived=False, fieldValueByName={"name": status} if status else None, content=dict(
+        number=issue, title=title or f"Phase {n}: t{n}", state=state, author={"login": author},
+        repository={"nameWithOwner": slug}, labels={"nodes": [{"name": l} for l in labels]}))
+
+
+class Board(DriverBase):
+    """Recorded board responses; the repository with the spec files is real."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = Path(self.enterContext(tempfile.TemporaryDirectory())) / "p"
+        ap.CFG["project_opts"] = {"p": {"board": 2}}
+        self.nodes = [item(9, 90), item(5, 50, labels=("phase", "parked")), item(3, 30), item(7, 70)]
+        self.fail = False
+        (self.repo / "docs/roadmap").mkdir(parents=True)
+        self.git("init", "-q", "-b", "main")
+        self.spec(3, 5, 9)
+        self.real_run = subprocess.run
+        for k, v in (("PROJECTS_DIR", self.repo.parent), ("_BOARD", {}),
+                     ("repo_info", lambda p: (self.repo, "o/p", "main"))):
+            m = mock.patch.object(ap, k, v)
+            m.start()
+            self.addCleanup(m.stop)
+        m = mock.patch.object(ap.subprocess, "run", self.fake_run)
+        m.start()
+        self.addCleanup(m.stop)
+
+    def git(self, *a):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *a], cwd=self.repo, check=True,
+                       capture_output=True)
+
+    def spec(self, *phases):
+        for n in phases:
+            (self.repo / f"docs/roadmap/phase-{n}.md").write_text(f"# Phase {n} - spec text {n}\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "c")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+    def fake_run(self, cmd, **k):
+        if cmd[0] != "gh":
+            return self.real_run(cmd, **k)
+        if self.fail:
+            return types.SimpleNamespace(returncode=1, stdout="", stderr="HTTP 502")
+        page = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": self.nodes}
+        return types.SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(
+            {"data": {"user": {"projectV2": {"items": page}}}}))
+
+    def test_next_phase_is_the_top_ready_one_with_a_spec(self):
+        rows = ap.next_phases("p", "main")  # 5 is parked, 7 has no spec
+        self.assertEqual([(r["phase"], r["issue"], p) for r, p in rows],
+                         [(9, 90, "docs/roadmap/phase-9.md"), (3, 30, "docs/roadmap/phase-3.md")])
+
+    def test_only_the_owners_open_phase_issues_count(self):
+        bad = [item(1, 1, author="stranger"), item(1, 2, labels=()), item(1, 3, state="CLOSED"),
+               item(1, 4, slug="o/other"), item(1, 5, title="Follow-ups"), dict(isArchived=False, content=None)]
+        self.assertEqual(ap.parse_board(bad, "o/p", "me"), [])
+        self.assertFalse(ap.parse_board([item(1, 6, status="Done")], "o/p", "me")[0]["ready"])
+
+    def test_precheck_reads_the_specs_in_board_order(self):
+        seen = []
+        with mock.patch.object(ap, "helper", lambda t, p, data="": seen.append(data) or "x\nPENDING: Phase 9: t9"), \
+                mock.patch.object(ap, "sh", lambda cmd, cwd=None, check=True:
+                                  self.real_run(cmd, cwd=cwd, capture_output=True, text=True).stdout.strip()), \
+                mock.patch.object(ap, "in_flight_prs", lambda p: []), mock.patch.object(ap, "claims", None), \
+                mock.patch.object(ap, "AP", Path(ap.__file__).parent):
+            self.assertTrue(ap.has_pending_step("p"))
+        self.assertLess(seen[0].index("spec text 9"), seen[0].index("spec text 3"))
+        self.assertNotIn("spec text 5", seen[0])
+
+    def test_hash_follows_order_and_specs(self):
+        def h():
+            ap._BOARD.clear()
+            return ap.roadmap_hash("p", "main")
+        first = h()
+        self.assertEqual(first, h())
+        self.nodes.reverse()
+        moved = h()
+        self.assertNotEqual(first, moved)
+        self.spec(11)
+        self.assertNotEqual(moved, h())
+
+    def test_api_failure_starts_nothing(self):
+        args = types.SimpleNamespace(project=None, mode=None, force=False)
+        self.assertEqual(ap.choose_work(self.state, args)[:2], ("p", "implement"))
+        ap._BOARD.clear()
+        self.fail = True
+        self.assertIsNone(ap.choose_work(self.state, args))
+        with self.assertRaises(ap.BoardError):
+            ap.board_phases("p")
+
+    def test_prompt_lists_the_order(self):
+        rule = ap.board_rule("p", "main", "implement")
+        self.assertLess(rule.index("Phase 9: t9"), rule.index("Phase 3: t3"))
+        self.assertIn("issue #90", rule)
 
 
 class BillingBypass(unittest.TestCase):
